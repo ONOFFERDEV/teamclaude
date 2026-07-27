@@ -2,12 +2,22 @@ import http from 'node:http';
 import { writeFile, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isTokenExpiringSoon, normalizeExpiresAt } from './oauth.js';
+import { atomicConfigUpdate } from './config.js';
 
 
 const HOP_BY_HOP_HEADERS = new Set([
   'host', 'connection', 'keep-alive', 'transfer-encoding',
   'te', 'trailer', 'upgrade', 'proxy-authorization', 'proxy-authenticate',
 ]);
+
+// How many completed requests the in-memory activity ring keeps (see below).
+// Small and fixed: it is a live tail for a dashboard, not an audit log.
+const ACTIVITY_MAX = 120;
+
+// Max body accepted on the control-plane route. These are tiny JSON commands;
+// a small cap keeps a body-buffering path that isn't the proxied one from
+// becoming a memory lever.
+const CONTROL_MAX_BODY = 64 * 1024;
 
 export function createProxyServer(accountManager, config, hooks = {}) {
   const upstream = config.upstream || 'https://api.anthropic.com';
@@ -34,6 +44,19 @@ export function createProxyServer(accountManager, config, hooks = {}) {
 
   if (logDir) {
     mkdir(logDir, { recursive: true }).catch(() => {});
+  }
+
+  // ── Activity ring ──────────────────────────────────────────────────────────
+  // A bounded in-memory tail of COMPLETED request routing, so any local monitor
+  // (the fleet dashboard) can read "which call went to which account" over HTTP
+  // instead of parsing the `--log-to` sink off disk. Server-internal on purpose:
+  // it is fed at the same points the optional `hooks` fire, so it works headless
+  // (no TUI) without changing the hooks API. Only the fields below are ever
+  // recorded — never headers, credentials, or request/response bodies.
+  const activity = [];              // oldest-first; newest pushed
+  function recordActivity(ev) {
+    activity.push(ev);
+    if (activity.length > ACTIVITY_MAX) activity.shift();
   }
 
   // ── Active warm-up ─────────────────────────────────────────────────────────
@@ -323,6 +346,90 @@ export function createProxyServer(accountManager, config, hooks = {}) {
     warmupTimer.unref(); // never keep the process alive just for warm-up
   }
 
+  // ── Control plane (POST /teamclaude/accounts) ──────────────────────────────
+  // Hot-apply an enable/disable/priority change to the RUNNING proxy. The only
+  // other in-server path that picks up a config edit is the TUI's 'R'
+  // (syncAccountsFromDisk), which a headless server doesn't have — so until now
+  // a change from outside meant a full restart. Each action writes all three
+  // copies that must not diverge (see "config ⇄ memory synchronization" in
+  // CLAUDE.md): the live AccountManager (setEnabled/setPriority, which
+  // re-prioritize), the in-memory `config.accounts` the TUI saves from (skip it
+  // and an unrelated later save spreads the stale value back over disk), and the
+  // on-disk config via atomicConfigUpdate (re-reads first, so a concurrent
+  // token-refresh write isn't clobbered). Entries are matched accountUuid-first
+  // then name — the project-wide sync key, since indexes shift.
+  const findConfigEntry = (list, acct) =>
+    (acct.accountUuid && list.find(c => c.accountUuid === acct.accountUuid))
+    || list.find(c => c.name === acct.name);
+
+  async function applyAccountChanges(changes) {
+    for (const ch of changes) {
+      if (ch.enabled !== undefined && ch.account.enabled !== ch.enabled) {
+        accountManager.setEnabled(ch.account, ch.enabled);
+      }
+      if (ch.priority !== undefined && ch.account.priority !== ch.priority) {
+        accountManager.setPriority(ch.account, ch.priority);
+      }
+      const mem = Array.isArray(config.accounts) ? findConfigEntry(config.accounts, ch.account) : null;
+      if (mem) {
+        if (ch.enabled !== undefined) mem.enabled = ch.enabled;
+        // Write `null` rather than deleting the key: the TUI's saveConfig merges
+        // {...diskEntry, ...memEntry}, so a deleted key would let a stale disk
+        // priority survive the very save meant to clear it.
+        if (ch.priority !== undefined) mem.priority = ch.priority;
+      }
+    }
+    await atomicConfigUpdate(cfg => {
+      if (!Array.isArray(cfg.accounts)) return;
+      for (const ch of changes) {
+        const disk = findConfigEntry(cfg.accounts, ch.account);
+        if (!disk) continue;
+        if (ch.enabled !== undefined) disk.enabled = ch.enabled;
+        if (ch.priority !== undefined) disk.priority = ch.priority;
+      }
+    });
+  }
+
+  /** Run one control command. Returns null on success, or an error message. */
+  async function handleAccountControl(payload) {
+    const action = payload?.action;
+    if (action === 'sync') {
+      // Same reload the TUI's 'R' performs; supplied by index.js since config
+      // reconciliation lives there.
+      if (!hooks.syncAccounts) return 'sync is unavailable on this server';
+      await hooks.syncAccounts();
+      return null;
+    }
+    if (action === 'auto') {
+      await applyAccountChanges(accountManager.accounts.map(a => ({ account: a, priority: null })));
+      return null;
+    }
+    if (typeof payload?.name !== 'string' || !payload.name) {
+      return `action "${action}" requires a "name"`;
+    }
+    const target = accountManager.accounts.find(a => a.name === payload.name);
+    if (!target) return `account "${payload.name}" not found`;
+    if (action === 'enable' || action === 'disable') {
+      await applyAccountChanges([{ account: target, enabled: action === 'enable' }]);
+      return null;
+    }
+    if (action === 'pin') {
+      // "Use this one": rank the target first and return everyone else to auto,
+      // so the rest stay a use-or-lose fallback rather than a frozen order.
+      await applyAccountChanges(accountManager.accounts.map(a => ({
+        account: a, priority: a === target ? 0 : null,
+      })));
+      return null;
+    }
+    if (action === 'priority') {
+      const p = payload.priority;
+      if (p !== null && !Number.isFinite(p)) return 'priority must be a number or null';
+      await applyAccountChanges([{ account: target, priority: p === null ? null : Math.floor(p) }]);
+      return null;
+    }
+    return `unknown action "${action}"`;
+  }
+
   const server = http.createServer(async (req, res) => {
     try {
       // Auth check — skip for localhost connections
@@ -342,6 +449,14 @@ export function createProxyServer(accountManager, config, hooks = {}) {
       if (req.method === 'GET' && req.url === '/teamclaude/status') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(accountManager.getStatus(), null, 2));
+        return;
+      }
+
+      // Recent routing, newest-first — the activity ring above. Same auth gate as
+      // /teamclaude/status (checked above): free from localhost, x-api-key remote.
+      if (req.method === 'GET' && req.url === '/teamclaude/activity') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ events: activity.slice().reverse() }, null, 2));
         return;
       }
 
@@ -370,6 +485,26 @@ export function createProxyServer(accountManager, config, hooks = {}) {
         if (req.method === 'POST' && req.url === '/v1/oauth/token') {
           await relayRaw(req, res, upstream, maxBodyBytes);
           return; // outer finally decrements inFlightProxied
+        }
+
+        // Control plane. Handled here (inside the admission gate) because it also
+        // buffers a body; it is NEVER forwarded upstream.
+        if (req.method === 'POST' && req.url === '/teamclaude/accounts') {
+          const parsed = await readControlBody(req);
+          if (parsed.error) {
+            res.writeHead(parsed.status, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: parsed.error }));
+            return;
+          }
+          const failure = await handleAccountControl(parsed.value);
+          if (failure) {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: failure }));
+            return;
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify(accountManager.getStatus(), null, 2));
+          return;
         }
 
         // Track request
@@ -448,6 +583,14 @@ export function createProxyServer(accountManager, config, hooks = {}) {
             method: req.method, path: req.url,
             account: ctx.account, status: ctx.status,
           });
+          recordActivity({
+            ts: Date.now(),
+            method: req.method,
+            path: req.url,        // already pathname+search on a server request
+            account: ctx.account, // null if the request never reached an account
+            retry: ctx.retries ?? 0,
+            status: ctx.status,   // http status, or null if none was ever set
+          });
         }
       } finally {
         inFlightProxied--;
@@ -503,6 +646,32 @@ export function createProxyServer(accountManager, config, hooks = {}) {
   };
 
   return server;
+}
+
+/**
+ * Read + parse a control-plane JSON body, capped at CONTROL_MAX_BODY. Returns
+ * `{ value }` on success or `{ error, status }` — never throws, so a malformed
+ * command can't take the request handler down.
+ */
+async function readControlBody(req) {
+  const chunks = [];
+  let len = 0;
+  for await (const chunk of req) {
+    len += chunk.length;
+    if (len > CONTROL_MAX_BODY) {
+      req.destroy();
+      return { error: `Control body exceeds ${CONTROL_MAX_BODY} bytes.`, status: 413 };
+    }
+    chunks.push(chunk);
+  }
+  const raw = Buffer.concat(chunks).toString('utf-8').trim();
+  try {
+    const value = raw ? JSON.parse(raw) : {};
+    if (!value || typeof value !== 'object') return { error: 'Body must be a JSON object.', status: 400 };
+    return { value };
+  } catch {
+    return { error: 'Body must be valid JSON.', status: 400 };
+  }
 }
 
 /**
@@ -711,8 +880,11 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
     return;
   }
 
-  // Track which account handles this request
+  // Track which account handles this request. `retries` is the attempt index of
+  // the LAST routing decision, so a request that failed over lands here again and
+  // overwrites it with the final count.
   ctx.account = account.name;
+  ctx.retries = retryCount;
   hooks.onRequestRouted?.(reqId, { account: account.name });
 
   // Refresh OAuth token if needed. Stop waiting if the client disconnects (the

@@ -206,7 +206,20 @@ async function serverCommand() {
   const useTUI = process.stdout.isTTY && process.stdin.isTTY;
 
   let tui = null;
-  let hooks = {};
+  // Reload accounts from the config file into the running server. The TUI's 'R'
+  // and the HTTP control plane's {action:'sync'} are the same operation, so both
+  // go through this one closure — config reconciliation lives here, not in the
+  // server layer.
+  const syncFromDisk = async () => {
+    const diskConfig = await loadConfig();
+    if (!diskConfig) return 0;
+    return syncAccountsFromDisk(diskConfig, config, accountManager);
+  };
+  // Hooks the proxy calls. The per-request hooks only exist when there's a TUI to
+  // draw them, but syncAccounts is wired in BOTH modes: the headless server (the
+  // one the fleet dashboard spawns) has no 'R' key, so without this its only way
+  // to pick up a config edit would be a restart.
+  const hooks = { syncAccounts: syncFromDisk };
 
   if (useTUI) {
     tui = new TUI({
@@ -242,22 +255,16 @@ async function serverCommand() {
         // can't distinguish "added externally" from "deleted locally" at save time.
         diskConfig.accounts = mapped;
       }),
-      syncAccounts: async () => {
-        const diskConfig = await loadConfig();
-        if (!diskConfig) return 0;
-        return syncAccountsFromDisk(diskConfig, config, accountManager);
-      },
+      syncAccounts: syncFromDisk,
       // R also forces a fleet-wide quota re-measure. `server` is assigned below
       // (before listen), and the TUI only starts inside the listen callback, so
       // this closure never runs before the binding is initialized.
       refreshQuota: () => server.refreshQuotaAll(),
       onQuit: () => { server.close(() => process.exit(0)); },
     });
-    hooks = {
-      onRequestStart: (id, info) => tui.onRequestStart(id, info),
-      onRequestRouted: (id, info) => tui.onRequestRouted(id, info),
-      onRequestEnd: (id, info) => tui.onRequestEnd(id, info),
-    };
+    hooks.onRequestStart = (id, info) => tui.onRequestStart(id, info);
+    hooks.onRequestRouted = (id, info) => tui.onRequestRouted(id, info);
+    hooks.onRequestEnd = (id, info) => tui.onRequestEnd(id, info);
   }
 
   // If a TeamClaude server is already running on this config's port, don't try to
