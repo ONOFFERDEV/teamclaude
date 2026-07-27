@@ -329,19 +329,23 @@ function startCallbackServer(expectedState) {
     });
     server.on('error', reject);
 
-    // Timeout after 2 minutes (unref so it doesn't keep the process alive)
+    // Timeout after 10 minutes (unref so it doesn't keep the process alive)
     const timer = setTimeout(() => {
-      rejectCode(new Error('Login timed out after 2 minutes'));
+      rejectCode(new Error('Login timed out after 10 minutes'));
       server.close();
-    }, 120_000);
+    }, 600_000);
     timer.unref();
   });
 }
 
 function openBrowser(url) {
   const platform = process.platform;
-  const cmd = platform === 'darwin' ? 'open'
-    : platform === 'win32' ? 'start'
-    : 'xdg-open';
+  if (platform === 'win32') {
+    // cmd's `start` treats the first quoted argument as a window title,
+    // so a quoted URL alone opens nothing — pass an empty title first.
+    exec(`start "" ${JSON.stringify(url)}`, () => {});
+    return;
+  }
+  const cmd = platform === 'darwin' ? 'open' : 'xdg-open';
   exec(`${cmd} ${JSON.stringify(url)}`, () => {});
 }
