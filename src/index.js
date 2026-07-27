@@ -929,14 +929,33 @@ async function removeCommand() {
 
 // ── enable / disable / priority ─────────────────────────────
 
-/** Note that changes apply to a running server only after a reload/restart. */
-function noteRunningServerReload(config) {
-  return findRunningServer(config).then(running => {
-    if (running) {
-      console.log('A server is running — apply now with: teamclaude restart');
-      console.log('  (or press "R" in the TUI to reload from config).');
-    }
-  }).catch(() => {});
+/**
+ * Push a just-written config change into the running server, if there is one.
+ * The caller has already persisted via atomicConfigUpdate, so this asks the
+ * server to re-read disk — the exact reload the TUI's "R" performs, reached over
+ * the control plane so a headless server (which has no keyboard) gets it too.
+ * Best-effort: an older server without the route, or none running at all, just
+ * means the change lands on the next start, which we say plainly.
+ */
+async function noteRunningServerReload(config) {
+  let running;
+  try { running = await findRunningServer(config); } catch { return; }
+  if (!running) return;
+  const port = running.port ?? config?.proxy?.port;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 4000);
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/teamclaude/accounts`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'sync' }),
+      signal: ctrl.signal,
+    });
+    if (res.ok) { console.log(`  applied to the running server on :${port} — no restart needed.`); return; }
+  } catch { /* fall through to the manual instructions */ }
+  finally { clearTimeout(timer); }
+  console.log('A server is running but did not accept the live reload — apply with: teamclaude restart');
+  console.log('  (or press "R" in the TUI to reload from config).');
 }
 
 async function setEnabledCommand(enabled) {

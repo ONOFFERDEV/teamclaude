@@ -519,7 +519,7 @@ async function cmdAccount(sub, arg) {
     console.log('  pick interactively (↑/↓+Enter): fleet use');
     console.log('  pin as the account to use:      fleet use <acct>');
     console.log('  back to auto (use-or-lose):     fleet use auto');
-    console.log('  take out / back into pool:      fleet account disable|enable <acct>');
+    console.log('  take out / back into pool:      fleet disable|enable <acct>');
     return;
   }
 
@@ -530,9 +530,10 @@ async function cmdAccount(sub, arg) {
     return reportApply(r, 'cleared pins → auto (use-or-lose rotation)');
   }
 
-  // decide verb + target. `fleet account disable X` / `enable X` take an explicit arg;
-  // anything else (`fleet use X` / `fleet account X`) treats the token itself as the
-  // account to PIN.
+  // decide verb + target. `fleet use disable X` / `use enable X` take an explicit
+  // arg (the top-level `teamclaude disable|enable X` is the documented spelling —
+  // this is the shorthand that keeps working); anything else (`fleet use X`)
+  // treats the token itself as the account to PIN.
   let verb = 'pin', target = sub;
   if (['disable', 'off', 'enable', 'on'].includes(verb0)) { verb = verb0; target = arg; }
 
