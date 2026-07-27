@@ -4,6 +4,8 @@ Multi-account Claude proxy with automatic quota-based rotation for [Claude Code]
 
 Sits transparently between Claude Code and the Anthropic API, managing multiple Claude Max (or API key) accounts and automatically switching when one approaches its session or weekly quota limit.
 
+> This is the ONOFFERDEV fork of [jung-wan-kim/teamclaude](https://github.com/jung-wan-kim/teamclaude), extended with the `fleet` session dashboard (see [Fleet — session dashboard](#fleet--session-dashboard) below).
+
 ![TeamClaude TUI](screenshots/teamclaude.png)
 
 ## Features
@@ -27,7 +29,10 @@ Requires Node.js 18+.
 
 ```bash
 # Install (from this repo)
-npm install -g github:jung-wan-kim/teamclaude
+npm install -g github:ONOFFERDEV/teamclaude
+
+# ...or from a local clone:
+git clone https://github.com/ONOFFERDEV/teamclaude && cd teamclaude && npm install -g .
 
 # Add your first account (opens browser for OAuth)
 teamclaude login
@@ -179,6 +184,30 @@ Log full request/response details to a directory (one file per request):
 ```bash
 teamclaude server --log-to /tmp/requests
 ```
+
+## Fleet — session dashboard
+
+`src/fleet/` is a companion dashboard for every Claude Code session on the machine, not just traffic routed through this proxy. It fuses the official `claude agents --json` registry with a per-session status file written by a Claude Code hook (`src/fleet/hook.js`), so it can show what each session is actually doing — waiting on you, working, idle, or running in the background — alongside this proxy's account usage.
+
+```bash
+teamclaude watch                    # live full-screen dashboard (1s refresh)
+teamclaude ls                       # one-shot table, no alternate screen
+teamclaude send <prefix> <message>  # queue a message to the session matching <prefix>
+teamclaude all <message>            # broadcast a message to every live session
+teamclaude bg <task>                # spawn a new background agent (claude --bg)
+teamclaude use <account>            # switch the proxy's active account (fuzzy match)
+teamclaude pick                     # interactively pick the proxy's active account
+teamclaude clean                    # remove stale session state dirs (closed & >2h old)
+```
+
+Session state lives under `~/.claude/fleet/<sessionId>/`. It's never manually pruned by the hook, so `watch` and `ls` garbage-collect stale dirs on every start (closed in the registry and untouched for 2h+), and `watch` repeats the sweep every 6h while it runs; `clean` runs the same sweep on demand.
+
+Two endpoints on the proxy server back the dashboard's account panel:
+
+- `GET /teamclaude/activity` — recent request activity as an in-memory ring buffer (replaces the old file-based `--log-to` routing log for this purpose)
+- `POST /teamclaude/accounts` — mutate account state; the dashboard's account panel drives it with body `{ "name": "<account>", "action": "auto" | "pin" | "disable" | "enable" }`. The endpoint also accepts `sync` (no `name`, re-reads accounts from disk — what the TUI's `R` key triggers) and `priority` (an explicit numeric rank via `{ "name", "priority" }`), for callers other than the dashboard.
+
+Both endpoints apply to the live running server immediately — no restart needed, same as a CLI `disable`/`priority`/`enable` change picked up via config sync.
 
 ## Configuration
 

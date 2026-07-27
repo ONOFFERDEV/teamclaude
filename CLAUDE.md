@@ -31,7 +31,7 @@ TEAMCLAUDE_CONFIG=./config.json node src/index.js server
 
 ## Architecture
 
-Single CLI binary (`src/index.js`) dispatches subcommands; `server` boots the proxy. Six files, each a clear layer:
+Single CLI binary (`src/index.js`) dispatches subcommands; `server` boots the proxy. Seven files, each a clear layer:
 
 - **`src/index.js`** — CLI dispatcher + all non-server commands (`stop`, `restart`, `import`, `login`, `env`, `status`, `accounts`, `remove`, `api`). Owns the **config-sync wiring** between the running server, the TUI, and external CLI invocations (see below), and the **server-lifecycle helpers** (`findRunningServer`/`stopRunningServer` — discover a running proxy via the state file `getServerStatePath()`, falling back to a port probe + `lsof`, then SIGTERM→SIGKILL it; `server` writes the state file on listen and removes it on exit).
 - **`src/server.js`** — the HTTP proxy and the request-forwarding loop (`forwardRequest`), including account acquisition (concurrency slot), retry, rate-limit handling, SSE streaming, and optional request logging.
@@ -39,6 +39,9 @@ Single CLI binary (`src/index.js`) dispatches subcommands; `server` boots the pr
 - **`src/oauth.js`** — OAuth PKCE login, token refresh, profile fetch, and credential import from Claude Code. No proxy state here — pure functions.
 - **`src/config.js`** — load/save of `~/.config/teamclaude.json` (override via `TEAMCLAUDE_CONFIG`, or `$XDG_CONFIG_HOME`). Written `0o600`.
 - **`src/tui.js`** — full-screen terminal dashboard (alternate screen buffer). Only used when both stdin and stdout are TTYs; otherwise the server logs plainly.
+- **`src/fleet/{fleet,lib,hook}.js`** — companion session dashboard, dispatched as top-level CLI verbs (`watch`/`ls`/`send`/`all`/`bg`/`use`/`pick`/`clean`) rather than a `fleet` subcommand: fuses the official `claude agents --json` registry with per-session status written by a Claude Code hook (`hook.js`) to show every session on the machine, not just this proxy's traffic. State root `~/.claude/fleet/<sessionId>/`.
+
+The fleet dashboard's account panel is the other client of the control plane described in Request flow below: `GET /teamclaude/activity` (in-memory activity ring) and `POST /teamclaude/accounts` (the dashboard drives `auto`/`pin`/`disable`/`enable`; the endpoint also accepts `sync` and `priority` for other callers — see the TUI/CLI equivalents above). Both routes mutate through the same three-writer discipline as any other config change (see config ⇄ memory synchronization below), so a dashboard action is live immediately, no restart.
 
 ### Request flow (`forwardRequest` in server.js)
 

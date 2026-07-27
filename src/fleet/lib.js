@@ -6,15 +6,13 @@ import { spawnSync, spawn } from 'node:child_process';
 import https from 'node:https';
 import http from 'node:http';
 import {
-  mkdirSync, readFileSync, writeFileSync, renameSync,
+  mkdirSync, readFileSync, writeFileSync, renameSync, rmSync,
   readdirSync, existsSync, appendFileSync, statSync,
-  openSync, readSync, closeSync, unlinkSync,
+  openSync, readSync, closeSync,
 } from 'node:fs';
 
 export const CONFIG_DIR = process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude');
 export const FLEET_ROOT = join(CONFIG_DIR, 'fleet');
-// teamclaude `--log-to` sink: one .log per proxied request (see readProxyRouting).
-export const PROXY_LOG_DIR = join(FLEET_ROOT, 'proxy-logs');
 
 export function ensureDir(p) { mkdirSync(p, { recursive: true }); }
 export function instanceDir(id) { return join(FLEET_ROOT, id); }
@@ -36,14 +34,6 @@ export function writeJSONAtomic(p, obj) {
 export function nowISO() { return new Date().toISOString(); }
 export function shortId(id) { return (id || '').slice(0, 8); }
 export function labelFromCwd(cwd) { return cwd ? basename(cwd) || cwd : '?'; }
-
-// Is a process still alive? signal 0 = existence check.
-// On Windows, EPERM also means "exists but no permission".
-export function pidAlive(pid) {
-  if (!pid) return false;
-  try { process.kill(pid, 0); return true; }
-  catch (e) { return e.code === 'EPERM'; }
-}
 
 export function listInstances() {
   if (!existsSync(FLEET_ROOT)) return [];
@@ -116,6 +106,27 @@ export function listAgents(maxAgeMs = 2500) {
   return data;
 }
 
+// Delete stale session dirs under FLEET_ROOT: gone from the live agent registry
+// AND untouched for over maxAgeMs. Shared by `fleet clean` (on demand) and the
+// periodic background sweep in watch/ls — without it FLEET_ROOT (one dir per
+// session, forever) makes listInstances()'s readdir+readJSON sweep grow unbounded.
+// Never throws: a GC pass is best-effort housekeeping, not correctness-critical.
+export function gcStaleDirs(maxAgeMs = 2 * 3600 * 1000) {
+  let removed = 0;
+  try {
+    const live = new Set(listAgents().map((a) => a.sessionId));
+    for (const i of listInstances()) {
+      const closed = !live.has(i.session_id);
+      const old = (Date.now() - new Date(i.updated_at || 0).getTime()) > maxAgeMs;
+      if (closed && old) {
+        try { rmSync(instanceDir(i.session_id), { recursive: true, force: true }); removed++; }
+        catch { /* raced/locked */ }
+      }
+    }
+  } catch { /* best-effort */ }
+  return removed;
+}
+
 // --- per-session token usage (from the transcript JSONL) ---
 // Claude Code writes each session to ~/.claude/projects/<encoded-cwd>/<id>.jsonl.
 // The transcript has per-message `usage`; the LAST assistant message tells us how
@@ -137,35 +148,61 @@ function findTranscript(id) {
   _txPath.set(id, null);
   return null;
 }
-// Max context window for a model id (the 1M-context variants carry "[1m]").
-function maxCtxFor(model) {
-  if (model && /\[1m\]|1m|1000000/i.test(model)) return 1_000_000;
-  return 200_000;
-}
 const _txCache = new Map();         // path -> { mtime, stats }
+const TAIL_BYTES = 256 * 1024;      // transcripts can run tens of MB; only the tail matters
+
+// Read the last `maxBytes` of a file as text. When the read doesn't start at
+// byte 0 the leading line is partial (we landed mid-line) and is dropped.
+function readTail(p, size, maxBytes) {
+  const start = Math.max(0, size - maxBytes);
+  const len = size - start;
+  if (len <= 0) return '';
+  let fd;
+  try {
+    fd = openSync(p, 'r');
+    const buf = Buffer.alloc(len);
+    readSync(fd, buf, 0, len, start);
+    let text = buf.toString('utf8');
+    if (start > 0) {
+      const nl = text.indexOf('\n');
+      text = nl === -1 ? '' : text.slice(nl + 1);
+    }
+    return text;
+  } catch { return ''; }
+  finally { if (fd !== undefined) { try { closeSync(fd); } catch { /* noop */ } } }
+}
+
+// Scan newest-to-oldest for the last assistant message carrying `usage` and
+// return its context-window size (input + cache tokens). null = none found.
+function scanCtxFromEnd(text) {
+  const lines = text.split('\n');
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const l = lines[i];
+    if (!l || l.indexOf('"usage"') === -1) continue;
+    let o; try { o = JSON.parse(l); } catch { continue; }
+    const u = o.message && o.message.usage;
+    if (!u) continue;
+    return (u.input_tokens || 0) + (u.cache_read_input_tokens || 0) + (u.cache_creation_input_tokens || 0);
+  }
+  return null;
+}
+
 export function tokenStats(id) {
   const p = findTranscript(id);
   if (!p) return null;
-  let mtime;
-  try { mtime = statSync(p).mtimeMs; } catch { return null; }
+  let size, mtime;
+  try { const st = statSync(p); size = st.size; mtime = st.mtimeMs; } catch { return null; }
   const hit = _txCache.get(p);
   if (hit && hit.mtime === mtime) return hit.stats;
-  let ctx = 0, out = 0, model = '';
-  try {
-    const lines = readFileSync(p, 'utf8').split('\n');
-    for (const l of lines) {
-      if (!l || l.indexOf('"usage"') === -1) continue;
-      let o; try { o = JSON.parse(l); } catch { continue; }
-      const u = o.message && o.message.usage;
-      if (!u) continue;
-      out += u.output_tokens || 0;
-      // last assistant message wins for the live context-window size
-      ctx = (u.input_tokens || 0) + (u.cache_read_input_tokens || 0) + (u.cache_creation_input_tokens || 0);
-      if (o.message.model) model = o.message.model;
-    }
-  } catch { return null; }
-  const stats = { ctx, out, model, max: maxCtxFor(model), pct: 0 };
-  stats.pct = stats.max ? Math.round((ctx / stats.max) * 100) : 0;
+  let ctx = scanCtxFromEnd(readTail(p, size, TAIL_BYTES));
+  if (ctx == null) {
+    // Tail window had no usage line (rare) — fall back to one full read; the
+    // mtime cache above means this can't repeat on an unchanged file.
+    let full;
+    try { full = readFileSync(p, 'utf8'); } catch { return null; }
+    ctx = scanCtxFromEnd(full) || 0;
+  }
+  const stats = { ctx };
   _txCache.set(p, { mtime, stats });
   return stats;
 }
@@ -481,69 +518,6 @@ export async function getProxyAccountsUsage(maxAgeMs = 60_000) {
   }));
   _acctUsageCache = { t: Date.now(), data };
   return data;
-}
-
-// Read just the first bytes of a file (the REQUEST section sits at the very top),
-// so we never pull heavy request/response bodies into memory to parse a header.
-function readLogHead(p, bytes = 2048) {
-  let fd;
-  try {
-    fd = openSync(p, 'r');
-    const buf = Buffer.alloc(bytes);
-    const read = readSync(fd, buf, 0, bytes, 0);
-    return buf.subarray(0, read).toString('utf8');
-  } catch { return ''; }
-  finally { if (fd !== undefined) { try { closeSync(fd); } catch { /* noop */ } } }
-}
-
-// Tail the teamclaude `--log-to` sink into per-request routing events for the
-// ACTIVITY region. Each proxied attempt writes one `YYYYMMDD_HHMMSS.mmm_NNNNN.log`
-// whose first section is `=== REQUEST (account: <email>, retry: <n>) ===` followed
-// by a `<METHOD> <upstreamUrl>` line. Returns newest-first
-// [{ time:'HH:MM:SS', method, path, account }]. Prunes the sink to the newest
-// KEEP_LOGS so heavy bodies can't accumulate. Purely READ-ONLY on teamclaude.
-const KEEP_LOGS = 40;
-export function readProxyRouting(n = 12) {
-  let files;
-  try {
-    files = readdirSync(PROXY_LOG_DIR).filter((f) => f.endsWith('.log'));
-  } catch { return []; }                        // dir absent → no traffic yet
-  files.sort();                                  // zero-padded ts ⇒ lexical == chronological
-  if (files.length > KEEP_LOGS) {                // prune oldest, keep the sink bounded
-    for (const f of files.slice(0, files.length - KEEP_LOGS)) {
-      try { unlinkSync(join(PROXY_LOG_DIR, f)); } catch { /* raced/locked */ }
-    }
-    files = files.slice(files.length - KEEP_LOGS);
-  }
-  const out = [];
-  // Newest-first over the WHOLE window (not a pre-sliced tail): count_tokens
-  // preflight calls dominate — one per message roundtrip — and would bury the
-  // /v1/messages inference the user actually watches. Skipping them here fills
-  // the region with n REAL routing events. One-line revert: delete the
-  // `path.includes('/count_tokens')` guard below.
-  for (const fn of files.slice().reverse()) {    // all files, newest first
-    if (out.length >= n) break;
-    const head = readLogHead(join(PROXY_LOG_DIR, fn));
-    if (!head) continue;
-    const lines = head.split('\n');
-    let hIdx = -1, account = '';
-    for (let i = 0; i < lines.length; i++) {     // keep LAST header (final routed account on retries)
-      const m = lines[i].match(/^=== REQUEST \(account: (.+?),/);
-      if (m) { hIdx = i; account = m[1]; }
-    }
-    if (hIdx < 0) continue;
-    const reqLine = (lines[hIdx + 1] || '').trim();
-    const sp = reqLine.indexOf(' ');
-    const method = sp > 0 ? reqLine.slice(0, sp) : reqLine;
-    const url = sp > 0 ? reqLine.slice(sp + 1) : '';
-    let path = url;
-    try { const u = new URL(url); path = u.pathname + u.search; }
-    catch { path = url.replace(/^https?:\/\/[^/]+/, '') || url; }
-    if (path.includes('/count_tokens')) continue; // preflight noise → skip
-    const time = `${fn.slice(9, 11)}:${fn.slice(11, 13)}:${fn.slice(13, 15)}`;
-    out.push({ time, method, path, account });
-  }
-  return out;
 }
 
 // Spawn a NEW background agent via the official `claude --bg`. Returns immediately.

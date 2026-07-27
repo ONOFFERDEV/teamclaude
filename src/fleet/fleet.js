@@ -15,11 +15,10 @@
 // <prefix> matches the start of session id / background name / project folder.
 // Exports fleetMain(argv) instead of self-executing; see the dispatch table at
 // the bottom of this file and src/index.js for how each subcommand is wired.
-import { rmSync } from 'node:fs';
 import readline from 'node:readline';
 import {
-  listInstances, listAgents, spawnBackgroundAgent,
-  pushInbox, shortId, unreadCount, instanceDir, labelFromCwd,
+  listInstances, listAgents, spawnBackgroundAgent, gcStaleDirs,
+  pushInbox, shortId, unreadCount, labelFromCwd,
   getUsageLimits, tokenStats,
   fetchProxyStatus, ensureProxyServer, teamclaudePort, getProxyAccountsUsage,
   fetchProxyActivity, listProxyAccounts, applyAccountAction,
@@ -103,9 +102,6 @@ function untilOf(t) {
   if (h > 0) return `${h}h${m % 60}m`;
   return `${m}m`;
 }
-// color a 0-100 percent: green<70, yellow<90, red
-function pctColor(p) { return p >= 90 ? C.red : p >= 70 ? C.yellow : C.green; }
-
 // A slim, background-filled percent bar (borrowed from teamclaude's TUI): the fill
 // is green<70 / yellow<90 / red, the empty tail is dim-gray, and the number is
 // centered on top. Width is w VISIBLE cells; stripAnsi() in vlen()/cell() sees
@@ -121,9 +117,6 @@ function bar(p, w = 10) {
   const filled = chars.slice(0, f), empty = chars.slice(f);
   return (filled ? `\x1b[${bg};97m${filled}` : '') + (empty ? `\x1b[100;37m${empty}` : '') + C.reset;
 }
-// Collapse a prompt/activity blob to one clean display line (kill newlines/tabs).
-const oneline = (s) => String(s ?? '').replace(/\s+/g, ' ').trim();
-
 // One-line account rate-limit summary for the header. `u` = getUsageLimits() result.
 function usageLine(u) {
   if (!u || !u.data) return `${C.dim}usage: n/a${C.reset}`;
@@ -160,9 +153,8 @@ const META = {
   'bg-wait':{ icon: '🟡', c: C.yellow },
   'bg-run': { icon: '🟢', c: C.green },
   'bg-idle':{ icon: '🔵', c: C.blue },
-  closed:   { icon: '🔴', c: C.red },
 };
-const RANK = { waiting: 0, 'bg-wait': 1, working: 2, 'bg-run': 3, idle: 4, 'bg-idle': 5, closed: 6 };
+const RANK = { waiting: 0, 'bg-wait': 1, working: 2, 'bg-run': 3, idle: 4, 'bg-idle': 5 };
 
 function buildRows() {
   const agents = listAgents();
@@ -175,7 +167,6 @@ function buildRows() {
       sessionId: a.sessionId,
       kind: a.kind === 'background' ? 'bg' : 'fg',
       label: a.name || labelFromCwd(a.cwd),
-      content: h.last_prompt || h.activity || '',
       startedAt: a.startedAt,
       seenAt: h.updated_at,
       inbox: unreadCount(a.sessionId),
@@ -341,6 +332,7 @@ function matchRows(prefix) {
 }
 
 async function cmdLs() {
+  try { gcStaleDirs(); } catch { /* never let housekeeping break a one-shot ls */ }
   await Promise.all([refreshLimits(), refreshProxy()]);  // ls only reports; it never starts the server
   process.stdout.write(render() + '\n');
 }
@@ -351,6 +343,7 @@ function cmdWatch() {
   const leave = '\x1b[?25h\x1b[?1049l';        // show cursor + restore screen
   // Each frame: home the cursor, redraw, then clear anything left below.
   const draw = () => { _frame = (_frame + 1) % SPINNER.length; process.stdout.write('\x1b[H' + render(true) + '\x1b[0J'); };
+  try { gcStaleDirs(); } catch { /* never let housekeeping break the dashboard */ }
   process.stdout.write(enter);
   refreshLimits().then(draw);                  // first usage fetch, then repaint
   // Boot (or adopt) the teamclaude proxy once at dashboard start; afterwards
@@ -361,7 +354,8 @@ function cmdWatch() {
   const t = setInterval(draw, 1000);
   const tu = setInterval(refreshLimits, 60000); // refresh account limits every 60s
   const tp = setInterval(refreshProxy, 5000);   // proxy quota bars every 5s
-  const quit = () => { clearInterval(t); clearInterval(tu); clearInterval(tp); process.stdout.write(leave); process.exit(0); };
+  const tg = setInterval(() => { try { gcStaleDirs(); } catch { /* best-effort */ } }, 6 * 3600 * 1000); // sweep stale dirs every 6h
+  const quit = () => { clearInterval(t); clearInterval(tu); clearInterval(tp); clearInterval(tg); process.stdout.write(leave); process.exit(0); };
   process.on('SIGINT', quit);
   process.on('exit', () => process.stdout.write(leave));
 }
@@ -587,13 +581,7 @@ async function cmdPick() {
 }
 
 function cmdClean() {
-  const agents = new Set(listAgents().map((a) => a.sessionId));
-  let removed = 0;
-  for (const i of listInstances()) {
-    const closed = !agents.has(i.session_id);
-    const old = (Date.now() - new Date(i.updated_at || 0).getTime()) > 2 * 3600 * 1000;
-    if (closed && old) { try { rmSync(instanceDir(i.session_id), { recursive: true, force: true }); removed++; } catch { /* */ } }
-  }
+  const removed = gcStaleDirs();
   console.log(`cleaned ${removed} closed session dir(s) (gone from registry & >2h old).`);
 }
 
