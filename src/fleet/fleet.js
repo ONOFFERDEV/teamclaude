@@ -1,0 +1,641 @@
+// src/fleet/fleet.js — the control tower (ported from ~/.claude/fleet/fleet.mjs).
+//
+// Fuses two sources:
+//   1. `claude agents --json`  -> authoritative liveness/pid/status/kind for EVERY
+//      claude session (foreground + background), independent of our hook.
+//   2. our fleet hook status.json -> last_prompt, activity, and the inbox (control).
+//
+//   teamclaude watch          live dashboard
+//   teamclaude ls             one-shot table
+//   teamclaude send <prefix> <message...>   queue a command to one session
+//   teamclaude all <message...>             broadcast to every live session
+//   teamclaude bg <task...>                 spawn a NEW background agent (claude --bg)
+//   teamclaude clean          forget closed sessions (hook dirs) not seen in >2h
+//
+// <prefix> matches the start of session id / background name / project folder.
+// Exports fleetMain(argv) instead of self-executing; see the dispatch table at
+// the bottom of this file and src/index.js for how each subcommand is wired.
+import { rmSync } from 'node:fs';
+import readline from 'node:readline';
+import {
+  listInstances, listAgents, spawnBackgroundAgent,
+  pushInbox, shortId, unreadCount, instanceDir, labelFromCwd,
+  getUsageLimits, tokenStats,
+  fetchProxyStatus, ensureProxyServer, teamclaudePort, getProxyAccountsUsage,
+  readProxyRouting, listProxyAccounts, applyProxyAccountChange,
+} from './lib.js';
+
+const C = {
+  reset: '\x1b[0m', dim: '\x1b[2m', bold: '\x1b[1m',
+  green: '\x1b[32m', yellow: '\x1b[33m', red: '\x1b[31m',
+  blue: '\x1b[34m', gray: '\x1b[90m', cyan: '\x1b[36m', mag: '\x1b[35m',
+};
+
+// Fixed dashboard width (visible cells) + a braille spinner for live/busy rows.
+// _frame advances once per watch redraw so working/bg-run rows show a turning glyph.
+const W = 100;
+const SPINNER = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏';
+let _frame = 0;
+
+// --- display-width helpers (CJK/emoji = 2 cells) ---
+function charW(cp) {
+  if (cp >= 0x1100 && (
+    cp <= 0x115f || (cp >= 0x2e80 && cp <= 0xa4cf) || (cp >= 0xac00 && cp <= 0xd7a3) ||
+    (cp >= 0xf900 && cp <= 0xfaff) || (cp >= 0xfe30 && cp <= 0xfe4f) ||
+    (cp >= 0xff00 && cp <= 0xff60) || (cp >= 0xffe0 && cp <= 0xffe6) || (cp >= 0x1f000)
+  )) return 2;
+  return 1;
+}
+const stripAnsi = (s) => String(s ?? '').replace(/\x1b\[[0-9;]*m/g, '');
+function vlen(s) { let w = 0; for (const ch of stripAnsi(s)) w += charW(ch.codePointAt(0)); return w; }
+function cell(s, n) {
+  s = String(s ?? '');
+  if (vlen(s) <= n) return s + ' '.repeat(n - vlen(s));
+  let out = '', w = 0;
+  for (const ch of stripAnsi(s)) {
+    const cw = charW(ch.codePointAt(0));
+    if (w + cw > n - 1) break;
+    out += ch; w += cw;
+  }
+  return out + '…' + ' '.repeat(Math.max(0, n - w - 1));
+}
+// Clamp one rendered line to EXACTLY w visible cells: ANSI-aware truncate if it
+// overflows, right-pad with spaces if it's short. The padding keeps every row's
+// right edge flush and — crucially in the alt-screen watch — wipes any longer
+// glyphs left over from a previous frame (\x1b[0J only clears BELOW the cursor,
+// not stale text to the right of each redrawn line).
+function fitLine(s, w = W) {
+  const v = vlen(s);
+  if (v <= w) return s + ' '.repeat(w - v);
+  let out = '', width = 0, i = 0; const str = String(s);
+  while (i < str.length && width < w) {
+    if (str[i] === '\x1b') {                        // copy color escapes verbatim (0 width)
+      const m = str.slice(i).match(/^\x1b\[[0-9;]*m/);
+      if (m) { out += m[0]; i += m[0].length; continue; }
+    }
+    const cp = str.codePointAt(i), ch = String.fromCodePoint(cp), cw = charW(cp);
+    if (width + cw > w) break;
+    out += ch; width += cw; i += ch.length;
+  }
+  return out + C.reset + ' '.repeat(Math.max(0, w - width));
+}
+function ageOf(t) {
+  if (!t) return '—';
+  const s = Math.max(0, Math.round((Date.now() - new Date(t).getTime()) / 1000));
+  if (s < 60) return `${s}s`;
+  const m = Math.round(s / 60); if (m < 60) return `${m}m`;
+  const h = Math.round(m / 60); if (h < 24) return `${h}h`;
+  return `${Math.round(h / 24)}d`;
+}
+function ktok(n) {
+  if (!n) return '—';
+  if (n < 1000) return `${n}`;
+  if (n < 1_000_000) return `${(n / 1000).toFixed(n < 10_000 ? 1 : 0)}k`;
+  return `${(n / 1_000_000).toFixed(1)}M`;
+}
+// time-until a future ISO timestamp, compact: 4h12m / 6d5h / <1m
+function untilOf(t) {
+  if (!t) return '';
+  const ms = new Date(t).getTime() - Date.now();
+  if (!(ms > 0)) return '';
+  const m = Math.floor(ms / 60000), h = Math.floor(m / 60), d = Math.floor(h / 24);
+  if (d > 0) return `${d}d${h % 24}h`;
+  if (h > 0) return `${h}h${m % 60}m`;
+  return `${m}m`;
+}
+// color a 0-100 percent: green<70, yellow<90, red
+function pctColor(p) { return p >= 90 ? C.red : p >= 70 ? C.yellow : C.green; }
+
+// A slim, background-filled percent bar (borrowed from teamclaude's TUI): the fill
+// is green<70 / yellow<90 / red, the empty tail is dim-gray, and the number is
+// centered on top. Width is w VISIBLE cells; stripAnsi() in vlen()/cell() sees
+// through the bg codes, so the box still pads correctly. null → dashes.
+function bar(p, w = 10) {
+  if (p == null) return `${C.gray}${'┈'.repeat(w)}${C.reset}`;
+  p = Math.max(0, Math.min(100, Math.round(p)));
+  const f = Math.round((p / 100) * w);
+  const bg = p >= 90 ? 41 : p >= 70 ? 43 : 42;   // red / yellow / green background
+  const label = `${p}%`;
+  const pad = w - label.length, lp = Math.max(0, pad >> 1), rp = Math.max(0, pad - lp);
+  const chars = (' '.repeat(lp) + label + ' '.repeat(rp)).slice(0, w);
+  const filled = chars.slice(0, f), empty = chars.slice(f);
+  return (filled ? `\x1b[${bg};97m${filled}` : '') + (empty ? `\x1b[100;37m${empty}` : '') + C.reset;
+}
+// Collapse a prompt/activity blob to one clean display line (kill newlines/tabs).
+const oneline = (s) => String(s ?? '').replace(/\s+/g, ' ').trim();
+
+// One-line account rate-limit summary for the header. `u` = getUsageLimits() result.
+function usageLine(u) {
+  if (!u || !u.data) return `${C.dim}usage: n/a${C.reset}`;
+  const d = u.data;
+  const seg = (label, p, reset) => {
+    if (p == null) return '';
+    const r = untilOf(reset);
+    return `${C.dim}${label}${C.reset} ${bar(p, 8)}${r ? ` ${C.dim}${r}${C.reset}` : ''}`;
+  };
+  const parts = [
+    seg('5h', d.fiveHourPercent, d.fiveHourResetsAt),
+    seg('wk', d.weeklyPercent, d.weeklyResetsAt),
+    seg('opus', d.opusWeeklyPercent, d.opusWeeklyResetsAt),
+    seg('sonnet', d.sonnetWeeklyPercent),
+  ].filter(Boolean);
+  const tag = u.stale ? `${C.dim}*${ageOf(Date.now() - (u.ageMs || 0))} old${C.reset}` : '';
+  return `${C.dim}⏳${C.reset} ${parts.join('  ')}${tag ? '  ' + tag : ''}`;
+}
+
+// --- fuse official agents with hook data ---
+function dispState(a, h) {
+  const hookFresh = h.updated_at && (Date.now() - new Date(h.updated_at).getTime() < 60000);
+  if (h.state === 'waiting' && hookFresh) return 'waiting';      // hook saw a permission/input prompt
+  if (a.kind === 'background') {
+    if (a.state === 'blocked') return 'bg-wait';
+    return a.status === 'busy' ? 'bg-run' : 'bg-idle';
+  }
+  return a.status === 'busy' ? 'working' : 'idle';
+}
+const META = {
+  waiting:  { icon: '🟡', c: C.yellow },
+  working:  { icon: '🟢', c: C.green },
+  idle:     { icon: '⚪', c: C.gray },
+  'bg-wait':{ icon: '🟡', c: C.yellow },
+  'bg-run': { icon: '🟢', c: C.green },
+  'bg-idle':{ icon: '🔵', c: C.blue },
+  closed:   { icon: '🔴', c: C.red },
+};
+const RANK = { waiting: 0, 'bg-wait': 1, working: 2, 'bg-run': 3, idle: 4, 'bg-idle': 5, closed: 6 };
+
+function buildRows() {
+  const agents = listAgents();
+  const hookById = new Map(listInstances().map((i) => [i.session_id, i]));
+  const seen = new Set();
+  const rows = agents.map((a) => {
+    seen.add(a.sessionId);
+    const h = hookById.get(a.sessionId) || {};
+    return {
+      sessionId: a.sessionId,
+      kind: a.kind === 'background' ? 'bg' : 'fg',
+      label: a.name || labelFromCwd(a.cwd),
+      content: h.last_prompt || h.activity || '',
+      startedAt: a.startedAt,
+      seenAt: h.updated_at,
+      inbox: unreadCount(a.sessionId),
+      tok: tokenStats(a.sessionId),
+      _disp: dispState(a, h),
+    };
+  });
+  // A live `claude -p` run registers as kind:interactive in the official registry
+  // (so it's already captured above as an fg row, CTX included) and disappears the
+  // moment it exits. Closed windows (hook status frozen, gone from registry) are
+  // intentionally NOT shown — only live foreground/background sessions appear.
+  return rows.sort((a, b) => (RANK[a._disp] - RANK[b._disp]) ||
+    (new Date(b.startedAt || 0) - new Date(a.startedAt || 0)));
+}
+
+// Account rate-limit snapshot, refreshed out-of-band so render() stays sync.
+let _limits = null;
+async function refreshLimits() { try { _limits = await getUsageLimits(); } catch { /* keep last */ } }
+
+// teamclaude proxy snapshot (null = down/not installed) + per-account usage
+// (from each account's own OAuth token, so it fills in without proxy traffic).
+let _proxy = null;
+let _acctUsage = [];
+let _routing = [];
+async function refreshProxy() {
+  try {
+    const [status, usage] = await Promise.all([fetchProxyStatus(), getProxyAccountsUsage()]);
+    _proxy = status; _acctUsage = usage;
+    _routing = readProxyRouting(12);            // per-request routing tail (sync, local files)
+  } catch { /* keep last good */ }
+}
+
+// Proxy section: a header line + ONE LINE PER ACCOUNT, each with its own
+// 5h / weekly / opus utilization. Usage comes from the per-account OAuth call
+// first (available immediately), then falls back to the proxy's observed quota.
+function proxyLines() {
+  const port = teamclaudePort();
+  const up = !!_proxy;
+  const proxyByName = new Map((_proxy?.accounts || []).map((a) => [a.name, a]));
+  // Account list: prefer live config-derived usage; fall back to proxy's list.
+  const accts = _acctUsage.length ? _acctUsage
+    : (_proxy?.accounts || []).map((a) => ({ name: a.name, usage: null, expired: false }));
+  if (!up && !accts.length) {
+    return [`${C.cyan}⇄${C.reset} ${C.dim}proxy :${port} ${C.red}down${C.reset}${C.dim} · start: teamclaude server${C.reset}`];
+  }
+  const head = up
+    ? `${C.cyan}⇄${C.reset} ${C.dim}proxy :${port}${C.reset}  ${C.green}▶${C.reset}${C.dim}=active${C.reset}  ${C.mag}#n${C.reset}${C.dim}=pinned · switch: fleet use <acct>${C.reset}`
+    : `${C.cyan}⇄${C.reset} ${C.dim}proxy :${port} ${C.red}down${C.reset}${C.dim} (usage below is live account data)${C.reset}`;
+  const lines = [head];
+  const seg = (label, v) => `${C.dim}${label}${C.reset} ${bar(v, 9)}`;
+  for (const a of accts) {
+    const p = proxyByName.get(a.name);
+    const active = up && a.name === _proxy.currentAccount;
+    const nm = (a.name || '?').split('@')[0];
+    // per-account OAuth usage first, then proxy's observed quota
+    let p5 = a.usage?.fiveHourPercent;
+    let p7 = a.usage?.weeklyPercent;
+    const po = a.usage?.opusWeeklyPercent;
+    if (p5 == null && p?.quota?.unified5h != null) p5 = Math.round(p.quota.unified5h * 100);
+    if (p7 == null && p?.quota?.unified7d != null) p7 = Math.round(p.quota.unified7d * 100);
+    const mark = active ? `${C.green}▶${C.reset}` : ' ';
+    // pinned-preference rank (config `priority`, 0 = most preferred). Shown so the
+    // user can see which account `fleet use` has pinned vs which are use-or-lose.
+    const pin = p && Number.isFinite(p.priority) ? ` ${C.mag}#${p.priority}${C.reset}` : '';
+    const state = p?.enabled === false ? ` ${C.dim}off${C.reset}`
+      : p?.rateLimitedUntil ? ` ${C.red}⏸throttled${C.reset}`
+      : a.expired ? ` ${C.yellow}tok?${C.reset}`
+      : '';
+    lines.push(`  ${mark} ${cell(nm, 12)}  ${seg('5h', p5)}  ${seg('wk', p7)}  ${seg('opus', po)}${pin}${state}`);
+  }
+  return lines;
+}
+
+function render(fill = false) {
+  const rows = buildRows();
+  const counts = rows.reduce((m, r) => ((m[r._disp] = (m[r._disp] || 0) + 1), m), {});
+  const out = [];
+  const title = ` CLAUDE FLEET ${C.dim}·${C.reset}${C.bold} ${rows.length} session(s) `;
+  const time = `${C.dim}${new Date().toLocaleTimeString()}${C.reset} `;
+  out.push(`${C.cyan}╭${'─'.repeat(W - 2)}╮${C.reset}`);
+  out.push(`${C.cyan}│${C.bold}${C.cyan}${title}${' '.repeat(Math.max(1, W - 2 - vlen(title) - vlen(time)))}${time}${C.cyan}│${C.reset}`);
+  const order = ['waiting', 'bg-wait', 'working', 'bg-run', 'idle', 'bg-idle', 'closed'];
+  const summary = order.filter((s) => counts[s])
+    .map((s) => `${META[s].icon} ${META[s].c}${counts[s]} ${s}${C.reset}`).join('  ') || `${C.dim}none${C.reset}`;
+  out.push(`${C.cyan}│${C.reset}  ${summary}${' '.repeat(Math.max(0, W - 4 - vlen(summary)))}${C.cyan}│${C.reset}`);
+  const usage = usageLine(_limits);
+  out.push(`${C.cyan}│${C.reset}  ${usage}${' '.repeat(Math.max(0, W - 4 - vlen(usage)))}${C.cyan}│${C.reset}`);
+  for (const line of proxyLines()) {
+    out.push(`${C.cyan}│${C.reset}  ${line}${' '.repeat(Math.max(0, W - 4 - vlen(line)))}${C.cyan}│${C.reset}`);
+  }
+  out.push(`${C.cyan}╰${'─'.repeat(W - 2)}╯${C.reset}`);
+  const G = ' '; // column gutter
+  out.push(C.dim + '  ' + [cell('ID', 9), cell('KIND', 4), cell('STATE', 10),
+    cell('PROJECT / TASK', 28), cell('CTX', 6), cell('UP', 5), 'BOX'].join(G) + C.reset);
+  out.push(C.dim + ' ' + '─'.repeat(W - 2) + C.reset);
+  for (const r of rows) {
+    const m = META[r._disp];
+    const mark = r._disp === 'waiting' || r._disp === 'bg-wait' ? `${C.yellow}▸${C.reset}`
+      : r._disp === 'working' || r._disp === 'bg-run' ? `${C.green}${SPINNER[_frame % SPINNER.length]}${C.reset}`
+      : r.kind === 'bg' ? `${C.mag}⚡${C.reset}` : ' ';
+    out.push(
+      mark + ' ' + [
+        cell(shortId(r.sessionId), 9),
+        cell(r.kind === 'bg' ? `${C.mag}bg${C.reset}` : `${C.dim}fg${C.reset}`, 4),
+        cell(`${m.icon} ${m.c}${r._disp}${C.reset}`, 10),
+        cell(r.label, 28),
+        cell(r.tok ? `${(r.tok.ctx >= 160000 ? C.red : r.tok.ctx >= 100000 ? C.yellow : C.dim)}${ktok(r.tok.ctx)}${C.reset}` : `${C.dim}·${C.reset}`, 6),
+        cell(ageOf(r.startedAt), 5),
+        (r.inbox ? `${C.yellow}✉${r.inbox}${C.reset}` : `${C.dim}·${C.reset}`),
+      ].join(G),
+    );
+  }
+
+  // ── ACTIVITY region ─────────────────────────────────────────────────────────
+  // A live tail of the teamclaude proxy's per-request routing: which upstream call
+  // was sent to which rotating Max account. Fed by readProxyRouting(), which parses
+  // teamclaude's `--log-to` sink (one file per proxied request). Newest first, each
+  // line reads as `HH:MM:SS  <METHOD> <path> → <account>`. Empty until traffic flows
+  // through the proxy (or if teamclaude was started without our --log-to sink).
+  out.push('');
+  const aLabel = ` ACTIVITY · proxy routing · ${_routing.length} recent `;
+  out.push(`${C.cyan}${C.bold} ACTIVITY${C.reset}${C.dim} · proxy routing · ${_routing.length} recent ${'─'.repeat(Math.max(1, W - vlen(aLabel)))}${C.reset}`);
+  if (!_routing.length) {
+    out.push(`${C.dim}   · 아직 프록시 경유 요청 없음 — 트래픽이 흐르면 채워집니다${C.reset}`);
+  } else {
+    for (const ev of _routing) {
+      // visible layout: ' '(1)+time(8)+'  '(2)+method+' '(1)+path+' → '(3)+account
+      const avail = Math.max(8, W - 15 - ev.method.length - vlen(ev.account));
+      const path = cell(ev.path, avail).trimEnd();   // truncate long paths; arrow hugs the path
+      out.push(` ${C.dim}${ev.time}${C.reset}  ${C.bold}${ev.method}${C.reset} ${C.cyan}${path}${C.reset} ${C.dim}→${C.reset} ${C.green}${ev.account}${C.reset}`);
+    }
+  }
+
+  // Footer pinned to the terminal's bottom row in watch (fill=true): pad the body
+  // with blank lines so the hint sits at the last row instead of floating right
+  // under the table. One-shot `ls` (fill=false) just prints body+footer as-is.
+  const footer = [
+    '',
+    `${C.dim} ⚡=background(attach via 'claude agents')  ·  send: fleet send <id> "msg"  ·  spawn: fleet bg "task"  ·  acct: fleet use <a>  ·  Ctrl-C${C.reset}`,
+  ];
+  // Pin the footer to the bottom in watch (fill=true). Two ways this scrolls if we're
+  // naive — both make the footer visibly creep upward every frame:
+  //  · body TALLER than the viewport → writing >H lines scrolls the screen each redraw.
+  //    Clamp the body (drop the oldest ACTIVITY tail) instead of overflowing.
+  //  · writing the very LAST viewport row can trip auto-wrap on some terminals, which
+  //    also scrolls. So target H-1 and leave the bottom row empty as a wrap guard.
+  if (fill) {
+    const H = (process.stdout.rows || 24) - 1;
+    const bodyMax = Math.max(0, H - footer.length);
+    if (out.length > bodyMax) out.length = bodyMax;   // overflow: truncate, never scroll
+    else while (out.length < bodyMax) out.push('');   // underflow: grow to pin footer down
+  }
+  out.push(...footer);
+  return out.map((l) => fitLine(l)).join('\n');
+}
+
+function matchRows(prefix) {
+  const p = String(prefix).toLowerCase();
+  return buildRows().filter((r) =>
+    (r.sessionId || '').toLowerCase().startsWith(p) ||
+    (r.label || '').toLowerCase().startsWith(p));
+}
+
+async function cmdLs() {
+  await Promise.all([refreshLimits(), refreshProxy()]);  // ls only reports; it never starts the server
+  process.stdout.write(render() + '\n');
+}
+function cmdWatch() {
+  // Use the alternate screen buffer: the dashboard stays pinned on one screen
+  // and refreshes in place (no scrollback build-up). Restored on exit.
+  const enter = '\x1b[?1049h\x1b[?25l';        // alt screen + hide cursor
+  const leave = '\x1b[?25h\x1b[?1049l';        // show cursor + restore screen
+  // Each frame: home the cursor, redraw, then clear anything left below.
+  const draw = () => { _frame = (_frame + 1) % SPINNER.length; process.stdout.write('\x1b[H' + render(true) + '\x1b[0J'); };
+  process.stdout.write(enter);
+  refreshLimits().then(draw);                  // first usage fetch, then repaint
+  // Boot (or adopt) the teamclaude proxy once at dashboard start; afterwards
+  // only *observe* it, so a manual `teamclaude stop` isn't fought.
+  ensureProxyServer().then((r) => { _proxy = r.status || null; draw(); });
+  refreshProxy().then(draw);                    // seed quota bars + routing tail before the 5s tick
+  draw();
+  const t = setInterval(draw, 1000);
+  const tu = setInterval(refreshLimits, 60000); // refresh account limits every 60s
+  const tp = setInterval(refreshProxy, 5000);   // proxy quota bars every 5s
+  const quit = () => { clearInterval(t); clearInterval(tu); clearInterval(tp); process.stdout.write(leave); process.exit(0); };
+  process.on('SIGINT', quit);
+  process.on('exit', () => process.stdout.write(leave));
+}
+
+function cmdSend(prefix, text) {
+  if (!prefix || !text) { console.error('usage: fleet send <id|project> "<message>"'); process.exit(1); }
+  const targets = matchRows(prefix).filter((r) => r._disp !== 'closed');
+  if (!targets.length) { console.error(`no live session matches "${prefix}"`); process.exit(1); }
+  if (targets.length > 1) {
+    console.error(`"${prefix}" matches ${targets.length} sessions — be more specific:`);
+    for (const t of targets) console.error(`  ${shortId(t.sessionId)}  ${t.kind}  ${t.label}`);
+    process.exit(1);
+  }
+  const t = targets[0];
+  pushInbox(t.sessionId, { from: 'control', text });
+  const note = t.kind === 'bg'
+    ? `delivered when it next runs its hook (background agent — for instant input use 'claude agents').`
+    : `delivered on its next turn boundary.`;
+  console.log(`→ queued for ${shortId(t.sessionId)} (${t.label}). ${note}`);
+}
+
+function cmdAll(text) {
+  if (!text) { console.error('usage: fleet all "<message>"'); process.exit(1); }
+  const live = buildRows().filter((r) => r._disp !== 'closed');
+  for (const r of live) pushInbox(r.sessionId, { from: 'control', text });
+  console.log(`→ broadcast queued to ${live.length} live session(s).`);
+}
+
+async function cmdBg(task, cwd) {
+  if (!task) { console.error('usage: fleet bg "<task>" [cwd]'); process.exit(1); }
+  const pr = await ensureProxyServer();
+  if (pr.started) console.log(`⇄ teamclaude proxy started on :${teamclaudePort()}`);
+  else if (pr.error && pr.error !== 'teamclaude not configured') console.log(`⇄ proxy unavailable: ${pr.error}`);
+  console.log(`spawning background agent: "${task}"${cwd ? ` @ ${cwd}` : ''} …`);
+  const r = spawnBackgroundAgent(task, cwd);
+  if (r.error || r.status !== 0) { console.error(`failed: ${r.error || r.stderr || 'exit ' + r.status}`); process.exit(1); }
+  console.log(`✓ started. ${(r.stdout || '').trim()}`);
+  console.log(`  watch it with: fleet   (it will appear as a ⚡bg row)`);
+}
+
+// ── account selection ────────────────────────────────────────────────────────
+// Pick / pin / toggle which Max account the teamclaude proxy routes through, right
+// from fleet. Applying a change RESTARTS the headless proxy atomically (the detached
+// server has no TUI hot-reload) — see applyProxyAccountChange() in lib.mjs. Default
+// verb for `fleet use <acct>` is PIN (priority 0, others → auto): least destructive,
+// keeps the rest as use-or-lose fallback. `auto` clears all pins.
+function reportApply(r, what) {
+  if (!r.ok) { console.error(`✗ ${what} — ${r.error || 'failed'}`); process.exit(1); }
+  const act = r.status?.currentAccount ? ` · active: ${r.status.currentAccount}` : '';
+  console.log(`✓ ${what}`);
+  console.log(`  proxy ${r.relaunched ? 'restarted' : (r.wasUp ? 'running' : 'started')} on :${teamclaudePort()}${act}`);
+}
+
+async function cmdAccount(sub, arg) {
+  const accounts = listProxyAccounts();
+  if (!accounts.length) {
+    console.error('teamclaude not configured (or no accounts). config: ~/.config/teamclaude.json');
+    process.exit(1);
+  }
+  // fuzzy-resolve an account arg to a unique full name (exact / prefix on full email
+  // or on the local-part), mirroring `fleet send`'s prefix UX.
+  const resolve = (q) => {
+    const s = String(q || '').toLowerCase();
+    if (!s) return [];
+    return accounts.filter((a) => {
+      const n = a.name.toLowerCase(), lp = n.split('@')[0];
+      return n === s || n.startsWith(s) || lp === s || lp.startsWith(s);
+    });
+  };
+
+  // no sub → just list (read-only, never restarts)
+  if (!sub) {
+    await refreshProxy();
+    const active = _proxy?.currentAccount;
+    console.log(`teamclaude accounts (proxy :${teamclaudePort()}${_proxy ? '' : ' — down'}):`);
+    const sorted = accounts.slice().sort((x, y) => (x.priority ?? 99) - (y.priority ?? 99));
+    for (const a of sorted) {
+      const mark = a.name === active ? '▶' : ' ';
+      const pin = a.priority != null ? ` #${a.priority}` : '';
+      const off = a.enabled ? '' : ' [disabled]';
+      console.log(`  ${mark} ${a.name}${pin}${off}`);
+    }
+    console.log('');
+    console.log('  pick interactively (↑/↓+Enter): fleet use');
+    console.log('  pin as the account to use:      fleet use <acct>');
+    console.log('  back to auto (use-or-lose):     fleet use auto');
+    console.log('  take out / back into pool:      fleet account disable|enable <acct>');
+    return;
+  }
+
+  const verb0 = String(sub).toLowerCase();
+  // `fleet use auto|clear|none` → drop every pin, pure use-or-lose rotation
+  if (['auto', 'clear', 'none'].includes(verb0)) {
+    const r = await applyProxyAccountChange((accts) => { for (const a of accts) delete a.priority; });
+    return reportApply(r, 'cleared pins → auto (use-or-lose rotation)');
+  }
+
+  // decide verb + target. `fleet account disable X` / `enable X` take an explicit arg;
+  // anything else (`fleet use X` / `fleet account X`) treats the token itself as the
+  // account to PIN.
+  let verb = 'pin', target = sub;
+  if (['disable', 'off', 'enable', 'on'].includes(verb0)) { verb = verb0; target = arg; }
+
+  const m = resolve(target);
+  if (!target || !m.length) { console.error(`no account matches "${target ?? ''}"`); process.exit(1); }
+  if (m.length > 1) {
+    console.error(`"${target}" matches ${m.length} accounts — be more specific:`);
+    for (const x of m) console.error(`  ${x.name}`);
+    process.exit(1);
+  }
+  const name = m[0].name;
+
+  if (verb === 'pin') {
+    const r = await applyProxyAccountChange((accts) => {
+      for (const a of accts) { if (a.name === name) a.priority = 0; else delete a.priority; }
+    });
+    return reportApply(r, `pinned ${name} (#0; others → auto)`);
+  }
+  if (verb === 'disable' || verb === 'off') {
+    const r = await applyProxyAccountChange((accts) => {
+      const a = accts.find((x) => x.name === name); if (a) a.enabled = false;
+    });
+    return reportApply(r, `disabled ${name} (out of rotation)`);
+  }
+  // enable / on
+  const r = await applyProxyAccountChange((accts) => {
+    const a = accts.find((x) => x.name === name); if (a) a.enabled = true;
+  });
+  return reportApply(r, `enabled ${name} (back in rotation)`);
+}
+
+// ── interactive account picker ───────────────────────────────────────────────
+// `fleet use` with no arg → a raw-mode picker: ↑/↓ move a cursor over the proxy
+// accounts (+ an "auto" row), Enter PINS the highlighted account (priority 0,
+// others → auto) and atomically restarts the headless proxy, q/Esc/Ctrl-C cancels.
+// Kept OUT of the live `watch` monitor on purpose (watch is a passive alt-screen
+// redraw loop; a blocking cursor would fight the 1s tick). Renders in the normal
+// buffer (no alt-screen) so the ✓/✗ result survives in scrollback after exit.
+async function cmdPick() {
+  const accounts = listProxyAccounts();
+  if (!accounts.length) {
+    console.error('teamclaude not configured (or no accounts). config: ~/.config/teamclaude.json');
+    process.exit(1);
+  }
+  // Non-interactive stdin (piped/redirected) can't drive a cursor → static list.
+  if (!process.stdin.isTTY || !process.stdout.isTTY) return cmdAccount(undefined, undefined);
+
+  await refreshProxy();
+  const active = _proxy?.currentAccount;
+  const rows = accounts.slice()
+    .sort((x, y) => (x.priority ?? 99) - (y.priority ?? 99) || x.name.localeCompare(y.name))
+    .map((a) => ({ kind: 'acct', a }));
+  rows.push({ kind: 'auto' });                         // last row = clear pins → rotation
+  let sel = rows.findIndex((r) => r.kind === 'acct' && r.a.name === active);
+  if (sel < 0) sel = 0;
+
+  const title = `⇄ teamclaude 계정 선택  (proxy :${teamclaudePort()}${_proxy ? '' : ' — down'})`;
+  const hint = '↑/↓ 이동 · Enter 적용(핀+재시작) · q/Esc 취소';
+  let drawn = 0;
+  const frame = () => {
+    const out = [`${C.cyan}${title}${C.reset}`];
+    rows.forEach((r, i) => {
+      const cur = i === sel;
+      const arrow = cur ? `${C.cyan}❯${C.reset} ` : '  ';
+      let label;
+      if (r.kind === 'auto') {
+        label = `${C.dim}⟳${C.reset} auto (use-or-lose 로테이션 · 핀 해제)`;
+      } else {
+        const a = r.a;
+        const mark = a.name === active ? `${C.green}▶${C.reset}` : ' ';
+        const pin = a.priority != null ? ` ${C.mag}#${a.priority}${C.reset}` : '';
+        const off = a.enabled ? '' : ` ${C.dim}[disabled]${C.reset}`;
+        label = `${mark} ${a.name}${pin}${off}`;
+      }
+      out.push(cur ? `${arrow}${C.bold}${label}${C.reset}` : `${arrow}${label}`);
+    });
+    out.push(`${C.dim}${hint}${C.reset}`);
+    let s = drawn ? `\x1b[${drawn}A` : '';             // rewind to top of prior block
+    s += out.map((l) => `\r\x1b[K${l}`).join('\n') + '\n';
+    process.stdout.write(s);
+    drawn = out.length;
+  };
+  frame();
+
+  await new Promise((resolve) => {
+    readline.emitKeypressEvents(process.stdin);
+    process.stdin.setRawMode(true);
+    process.stdin.resume();
+    const cleanup = () => {
+      process.stdin.removeListener('keypress', onKey);
+      try { process.stdin.setRawMode(false); } catch { /* ignore */ }
+      process.stdin.pause();
+    };
+    const onKey = async (str, key) => {
+      if (!key) return;
+      const n = key.name;
+      if ((key.ctrl && n === 'c') || n === 'escape' || n === 'q') {
+        cleanup();
+        process.stdout.write(`${C.dim}취소됨 — 변경 없음.${C.reset}\n`);
+        resolve();
+        return;
+      }
+      if (n === 'up' || n === 'k') { sel = (sel - 1 + rows.length) % rows.length; frame(); return; }
+      if (n === 'down' || n === 'j') { sel = (sel + 1) % rows.length; frame(); return; }
+      if (n === 'return' || n === 'enter') {
+        cleanup();
+        const r = rows[sel];
+        process.stdout.write(`${C.dim}⟳ 적용 중… (프록시 stop→편집→재기동)${C.reset}\n`);
+        let res, what;
+        if (r.kind === 'auto') {
+          res = await applyProxyAccountChange((accts) => { for (const a of accts) delete a.priority; });
+          what = 'cleared pins → auto (use-or-lose rotation)';
+        } else {
+          const name = r.a.name;
+          res = await applyProxyAccountChange((accts) => {
+            for (const a of accts) { if (a.name === name) a.priority = 0; else delete a.priority; }
+          });
+          what = `pinned ${name} (#0; others → auto)`;
+        }
+        reportApply(res, what);                        // exits 1 on failure; logs ✓ on success
+        resolve();
+      }
+    };
+    process.stdin.on('keypress', onKey);
+  });
+}
+
+function cmdClean() {
+  const agents = new Set(listAgents().map((a) => a.sessionId));
+  let removed = 0;
+  for (const i of listInstances()) {
+    const closed = !agents.has(i.session_id);
+    const old = (Date.now() - new Date(i.updated_at || 0).getTime()) > 2 * 3600 * 1000;
+    if (closed && old) { try { rmSync(instanceDir(i.session_id), { recursive: true, force: true }); removed++; } catch { /* */ } }
+  }
+  console.log(`cleaned ${removed} closed session dir(s) (gone from registry & >2h old).`);
+}
+
+// Entry point used by src/index.js's CLI dispatcher (dynamic import — see the
+// `watch`/`ls`/`send`/... cases there). Does nothing at import time; only this
+// function has side effects. `account`/`accounts` are intentionally NOT wired
+// here — teamclaude's own `accounts`/`disable`/`enable`/`priority` commands own
+// that namespace now. `use`/`pick` still work: they call cmdAccount/cmdPick
+// directly, reusing the same proxy-account-selection helpers.
+export async function fleetMain(argv) {
+  const [cmd, ...rest] = argv;
+  switch (cmd) {
+    case undefined:
+    case 'watch':
+      cmdWatch();
+      break;
+    case 'ls': case 'list':
+      await cmdLs();
+      break;
+    case 'send':
+      cmdSend(rest[0], rest.slice(1).join(' '));
+      break;
+    case 'all': case 'broadcast':
+      cmdAll(rest.join(' '));
+      break;
+    case 'bg': case 'spawn':
+      await cmdBg(rest[0], rest[1]);
+      break;
+    // bare `fleet use` / `fleet pick` → interactive arrow-key picker; `fleet use <acct>` → direct pin.
+    case 'use':
+      rest[0] ? await cmdAccount(rest[0], rest[1]) : await cmdPick();
+      break;
+    case 'pick':
+      await cmdPick();
+      break;
+    case 'clean':
+      cmdClean();
+      break;
+    default:
+      console.error(`unknown command: ${cmd}\n  fleet [watch|ls|send|all|bg|use|pick|clean]`);
+      process.exit(1);
+  }
+}

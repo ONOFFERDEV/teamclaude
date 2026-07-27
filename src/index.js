@@ -66,6 +66,24 @@ switch (command) {
     await apiCommand();
     process.exit(0);
     break;
+  // ── fleet: the session dashboard (ported from ~/.claude/fleet) ──
+  // `watch` runs its own alt-screen render loop and exits via Ctrl-C;
+  // the one-shot verbs fall through to the shared exit below.
+  case 'watch':
+  case 'ls':
+  case 'list':
+  case 'send':
+  case 'all':
+  case 'broadcast':
+  case 'bg':
+  case 'use':
+  case 'pick':
+  case 'clean': {
+    const { fleetMain } = await import('./fleet/fleet.js');
+    await fleetMain([command, ...args.slice(1)]);
+    if (command !== 'watch') process.exit(0);
+    break;
+  }
   case 'help':
   case '--help':
   case '-h':
@@ -987,6 +1005,16 @@ Commands:
                       to automatic ordering — weekly reset soonest drained first)
   api <path>          Call an API endpoint with account credentials
   help                Show this help
+
+Fleet (session dashboard):
+  watch               Live dashboard of every Claude Code session (alt-screen)
+  ls                  One-shot session table (report-only; never starts the proxy)
+  send <prefix> <msg> Queue a message to one session (prefix of id/name/folder)
+  all <msg>           Broadcast a message to every live session
+  bg <task> [cwd]     Spawn a new background agent (claude --bg) via the proxy
+  use [account]       Pin an account (interactive picker when no name given)
+  pick                Interactive account picker (same as bare "use")
+  clean               Forget closed-session state dirs not seen in >2h
 
 Options:
   --name NAME         Set account name (import/login)
