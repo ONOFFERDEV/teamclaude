@@ -23,6 +23,27 @@ Sits transparently between Claude Code and the Anthropic API, managing multiple 
 - **Request logging** — optional full request/response logging for debugging
 - **Zero dependencies** — uses only Node.js built-in modules
 
+## Architecture at a glance
+
+Claude Code talks to the proxy instead of Anthropic; the proxy owns the account pool and every quota decision. The fleet dashboard is a second client of the same server — it reads status/activity and mutates accounts over HTTP, so a change from the dashboard, the TUI, or the CLI all land in the same place.
+
+```mermaid
+flowchart LR
+    CC["Claude Code<br/>teamclaude run"] -->|ANTHROPIC_BASE_URL| PX
+    subgraph PX["TeamClaude proxy :3456"]
+        FR["forwardRequest<br/>retry · failover · streaming"]
+        AM["AccountManager<br/>quota · concurrency · tokens"]
+        RING["activity ring<br/>last 120 requests"]
+        FR --- AM
+        FR --- RING
+    end
+    PX -->|"account credentials"| UP["api.anthropic.com"]
+    UP -->|"anthropic-ratelimit-* headers"| AM
+    TUI["TUI (server on a TTY)"] --- PX
+    FLEET["fleet dashboard<br/>watch / ls / use"] -->|"GET /teamclaude/status<br/>GET /teamclaude/activity<br/>POST /teamclaude/accounts"| PX
+    CFG[("~/.config/teamclaude.json<br/>+ .quota.json snapshot")] --- AM
+```
+
 ## Quick Start
 
 Requires Node.js 18+.
@@ -146,7 +167,7 @@ teamclaude priority <name> <n|auto>  # pin explicit order (lower = preferred); "
 
 In the TUI, `↑`/`↓` select an account, `e` toggles enable/disable, and `o` grabs the selected account into order mode: `↑`/`↓` move its rank, `a` resets the WHOLE order back to `auto`, `c` clears just that account's rank, `Enter`/`Esc` done. Ranked accounts render as `#1 #2 …` and are preferred first; everything unranked stays on the automatic ordering — so you can pin a few accounts and let the rest rotate.
 
-CLI changes made while the server is running are picked up with **R** (reload) in the TUI or `teamclaude restart`.
+`disable` / `enable` / `priority` **apply to a running server immediately** — the command writes config, then asks the server over the control plane to re-read it (the same reload the TUI's **R** performs, so a headless server gets it too). No restart, no keypress. If no server is running, or it's an older build without the route, the change simply takes effect on the next start and the command says so.
 
 ### Run Claude Code through the proxy
 
@@ -202,12 +223,49 @@ teamclaude clean                    # remove stale session state dirs (closed & 
 
 Session state lives under `~/.claude/fleet/<sessionId>/`. It's never manually pruned by the hook, so `watch` and `ls` garbage-collect stale dirs on every start (closed in the registry and untouched for 2h+), and `watch` repeats the sweep every 6h while it runs; `clean` runs the same sweep on demand.
 
+No single source knows everything about a session, so the dashboard fuses four reads — and writes back through two channels:
+
+```mermaid
+flowchart LR
+    subgraph READ["read"]
+        REG["claude agents --json<br/>liveness · fg/bg · busy"]
+        HOOK["~/.claude/fleet/&lt;id&gt;/status.json<br/>hook: state · activity · last prompt"]
+        TX["~/.claude/projects/**/&lt;id&gt;.jsonl<br/>context tokens (tail read)"]
+        USE["OAuth usage API<br/>per-account 5h / weekly %"]
+        ACT["GET /teamclaude/activity<br/>which request went to which account"]
+    end
+    REG --> DASH["fleet dashboard"]
+    HOOK --> DASH
+    TX --> DASH
+    USE --> DASH
+    ACT --> DASH
+    DASH -->|"send / all →<br/>inbox.jsonl"| SESS["target session<br/>picks it up on its next turn"]
+    DASH -->|"use / pick →<br/>POST /teamclaude/accounts"| PROXY["running proxy<br/>applies live"]
+```
+
+The registry is authoritative for what is alive (a hook file alone can be a closed session's leftovers); the hook adds what the registry can't see (waiting on a permission prompt, the last prompt text); the transcript gives context size; the proxy supplies account usage and routing.
+
 Two endpoints on the proxy server back the dashboard's account panel:
 
 - `GET /teamclaude/activity` — recent request activity as an in-memory ring buffer (replaces the old file-based `--log-to` routing log for this purpose)
 - `POST /teamclaude/accounts` — mutate account state; the dashboard's account panel drives it with body `{ "name": "<account>", "action": "auto" | "pin" | "disable" | "enable" }`. The endpoint also accepts `sync` (no `name`, re-reads accounts from disk — what the TUI's `R` key triggers) and `priority` (an explicit numeric rank via `{ "name", "priority" }`), for callers other than the dashboard.
 
-Both endpoints apply to the live running server immediately — no restart needed, same as a CLI `disable`/`priority`/`enable` change picked up via config sync.
+Every account change — dashboard picker, TUI keys, or CLI `disable`/`enable`/`priority` — ends at the same control plane and applies to the live server immediately, writing all three copies that must not diverge (live `AccountManager`, the in-memory config the TUI saves from, and disk via `atomicConfigUpdate`).
+
+```mermaid
+sequenceDiagram
+    participant U as you
+    participant F as fleet use / CLI
+    participant S as running proxy
+    participant C as config on disk
+    U->>F: fleet use market
+    F->>S: POST /teamclaude/accounts {action pin}
+    S->>S: setPriority() → re-pick active account
+    S->>C: atomicConfigUpdate (re-reads first)
+    S-->>F: 200 + full account status
+    F-->>U: pinned market — applied live, no restart
+    Note over F,S: proxy down — config is edited directly, applied on next start
+```
 
 ## Configuration
 
@@ -258,6 +316,60 @@ TEAMCLAUDE_CONFIG=./my-config.json teamclaude server
 | `accounts[].priority` | Explicit selection rank (lower = preferred first; optional — unset means automatic use-or-lose ordering) |
 
 ## How It Works
+
+### Request flow
+
+Every request is admitted, given an account slot, and forwarded. Nothing ever sleeps holding the client connection: a 429 is classified first, then either the account is throttled and the request re-dispatched, or the request alone fails over.
+
+```mermaid
+flowchart TD
+    IN["incoming request"] --> ADM{"in-flight &lt; total capacity?"}
+    ADM -- no --> CAP["429 · retry-after 5s<br/>(rejected before buffering)"]
+    ADM -- yes --> OAUTH{"POST /v1/oauth/token?"}
+    OAUTH -- yes --> RELAY["relayed untouched<br/>client owns its own tokens"]
+    OAUTH -- no --> CTRL{"/teamclaude/* ?"}
+    CTRL -- yes --> LOCAL["status · activity · accounts<br/>never forwarded upstream"]
+    CTRL -- no --> BUF["buffer body<br/>(replayable on failover)"]
+    BUF --> ACQ["acquireAccount()<br/>free slot · connection affinity"]
+    ACQ -- "every account capped" --> QUEUE["overflow queue<br/>up to 15s"]
+    QUEUE -- "slot freed" --> ACQ
+    QUEUE -- "timeout / client gone" --> CAP
+    ACQ -- "no account available" --> DRY["429 · retry-after<br/>= soonest real quota reset"]
+    ACQ --> TOK["refresh token if expiring &lt; 5 min"]
+    TOK --> FWD["forward with account credentials"]
+    FWD --> RESP{"upstream response"}
+    RESP -- 2xx --> OK["updateQuota from headers<br/>stream back · record activity"]
+    RESP -- 401 --> R401["force refresh<br/>retry same account once"]
+    RESP -- "429 quota exhausted" --> R429A["throttle that account 1s–5m<br/>re-dispatch to another"]
+    RESP -- "429 rate / concurrency" --> R429B["fail this request over<br/>account NOT throttled"]
+    RESP -- "5xx · 529" --> R5XX["backoff · try another account"]
+    R401 --> FWD
+    R429A --> ACQ
+    R429B --> ACQ
+    R5XX --> ACQ
+```
+
+### Account selection
+
+Warm-up comes first (an unmeasured account has no quota data to sort by), then explicit pins, then use-or-lose. The chosen account is sticky so the prompt cache stays warm.
+
+```mermaid
+flowchart TD
+    SEL["getActiveAccount()"] --> WARM{"any account<br/>never measured?"}
+    WARM -- yes --> PROBE["route there first<br/>+ active probe (max_tokens 1)<br/>→ learn its quota headers"]
+    WARM -- no --> FILTER["drop: disabled · throttled ·<br/>utilization ≥ threshold (98%)"]
+    FILTER -- "none left" --> NONE["429 · retry-after from<br/>the soonest blocking window"]
+    FILTER --> PIN{"any explicit priority?"}
+    PIN -- yes --> RANK["lowest number wins<br/>(TUI 'o' · teamclaude priority · fleet use)"]
+    PIN -- no --> UOL["use-or-lose<br/>1. weekly 7d reset soonest<br/>2. session 5h reset soonest<br/>3. lowest utilization"]
+    RANK --> STICKY["sticky until:<br/>reeval timer (5 min) ·<br/>threshold crossed · 429 · disabled"]
+    UOL --> STICKY
+    STICKY --> AFF["live keep-alive connections<br/>keep their own account<br/>(cache locality)"]
+```
+
+> Model-scoped weekly windows (`7d_oi`, shown as "Fable" in Claude's usage UI) are tracked and displayed but deliberately never gate selection — an account over its Fable weekly limit still serves every other model.
+
+### Step by step
 
 1. Claude Code connects to the local proxy instead of `api.anthropic.com`
 2. The proxy selects the active account and forwards requests with that account's credentials
