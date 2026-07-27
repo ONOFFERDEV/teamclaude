@@ -37,16 +37,40 @@ const SPINNER = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏';
 let _frame = 0;
 
 // --- display-width helpers (CJK/emoji = 2 cells) ---
+// Emoji that predate the U+1F000 planes live in the BMP symbol blocks and are
+// East_Asian_Width=Wide — a terminal draws them 2 cells wide even though they
+// are a single UTF-16 unit. Counting them as 1 made every line holding one
+// (⏳ U+23F3, ⚪ U+26AA, ⚡ U+26A1 …) measure short, so the box border drifted
+// one column right per glyph. Ranges below are the EAW=W entries in U+2300–2BFF.
+const WIDE_BMP = [
+  [0x231a, 0x231b], [0x23e9, 0x23ec], [0x23f0, 0x23f0], [0x23f3, 0x23f3],
+  [0x25fd, 0x25fe], [0x2614, 0x2615], [0x2648, 0x2653], [0x267f, 0x267f],
+  [0x2693, 0x2693], [0x26a1, 0x26a1], [0x26aa, 0x26ab], [0x26bd, 0x26be],
+  [0x26c4, 0x26c5], [0x26ce, 0x26ce], [0x26d4, 0x26d4], [0x26ea, 0x26ea],
+  [0x26f2, 0x26f3], [0x26f5, 0x26f5], [0x26fa, 0x26fa], [0x26fd, 0x26fd],
+  [0x2705, 0x2705], [0x270a, 0x270b], [0x2728, 0x2728], [0x274c, 0x274c],
+  [0x274e, 0x274e], [0x2753, 0x2755], [0x2757, 0x2757], [0x2795, 0x2797],
+  [0x27b0, 0x27b0], [0x27bf, 0x27bf], [0x2b1b, 0x2b1c], [0x2b50, 0x2b50],
+  [0x2b55, 0x2b55],
+];
 function charW(cp) {
+  // Zero-width: ZWJ and the variation selectors that only re-style the glyph
+  // before them (VS16 makes a text symbol render as a wide emoji).
+  if (cp === 0x200d || cp === 0xfe0e || cp === 0xfe0f) return 0;
   if (cp >= 0x1100 && (
     cp <= 0x115f || (cp >= 0x2e80 && cp <= 0xa4cf) || (cp >= 0xac00 && cp <= 0xd7a3) ||
     (cp >= 0xf900 && cp <= 0xfaff) || (cp >= 0xfe30 && cp <= 0xfe4f) ||
     (cp >= 0xff00 && cp <= 0xff60) || (cp >= 0xffe0 && cp <= 0xffe6) || (cp >= 0x1f000)
   )) return 2;
+  if (cp >= 0x231a && cp <= 0x2b55) {
+    for (const [lo, hi] of WIDE_BMP) if (cp >= lo && cp <= hi) return 2;
+  }
   return 1;
 }
 const stripAnsi = (s) => String(s ?? '').replace(/\x1b\[[0-9;]*m/g, '');
-function vlen(s) { let w = 0; for (const ch of stripAnsi(s)) w += charW(ch.codePointAt(0)); return w; }
+// Exported for the width regression test — the box border drifts one column per
+// glyph this measures wrong, and that is invisible until someone eyeballs it.
+export function vlen(s) { let w = 0; for (const ch of stripAnsi(s)) w += charW(ch.codePointAt(0)); return w; }
 function cell(s, n) {
   s = String(s ?? '');
   if (vlen(s) <= n) return s + ' '.repeat(n - vlen(s));
