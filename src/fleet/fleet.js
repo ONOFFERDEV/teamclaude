@@ -265,6 +265,27 @@ async function refreshProxy() {
   } catch { /* keep last good */ }
 }
 
+// The account rows the dashboard shows, in render order. The key handler and the
+// renderer MUST agree on this list or the selection cursor points at a different
+// account than the one an action hits — hence one function, called by both.
+function proxyAccounts() {
+  return _acctUsage.length ? _acctUsage
+    : (_proxy?.accounts || []).map((a) => ({ name: a.name, usage: null, expired: false }));
+}
+
+// Arrow-key control state for `watch` (TTY only). `_sel` indexes proxyAccounts();
+// `_flash` is a transient result line — in the alt-screen a console.log would
+// corrupt the frame, so action feedback has to be rendered, not printed.
+let _keys = false;
+let _sel = 0;
+let _busy = false;
+let _flash = null;                                  // { text, until }
+function flash(text, ms = 4000) { _flash = { text, until: Date.now() + ms }; }
+function flashLine() {
+  if (!_flash || Date.now() > _flash.until) return null;
+  return _flash.text;
+}
+
 // Proxy section: a header line + ONE LINE PER ACCOUNT, each with its own
 // 5h / weekly / opus utilization. Usage comes from the per-account OAuth call
 // first (available immediately), then falls back to the proxy's observed quota.
@@ -272,14 +293,16 @@ function proxyLines() {
   const port = teamclaudePort();
   const up = !!_proxy;
   const proxyByName = new Map((_proxy?.accounts || []).map((a) => [a.name, a]));
-  // Account list: prefer live config-derived usage; fall back to proxy's list.
-  const accts = _acctUsage.length ? _acctUsage
-    : (_proxy?.accounts || []).map((a) => ({ name: a.name, usage: null, expired: false }));
+  const accts = proxyAccounts();
+  if (_sel >= accts.length) _sel = Math.max(0, accts.length - 1);
   if (!up && !accts.length) {
     return [`${C.cyan}⇄${C.reset} ${C.dim}proxy :${port} ${C.red}down${C.reset}${C.dim} · start: teamclaude server${C.reset}`];
   }
+  const switchHint = _keys
+    ? `${C.dim}· ↑/↓ select ${C.reset}${C.bold}Enter${C.reset}${C.dim} pin ${C.reset}${C.bold}e${C.reset}${C.dim} on/off ${C.reset}${C.bold}a${C.reset}${C.dim} auto${C.reset}`
+    : `${C.dim}=pinned · switch: fleet use <acct>${C.reset}`;
   const head = up
-    ? `${C.cyan}⇄${C.reset} ${C.dim}proxy :${port}${C.reset}  ${C.green}▶${C.reset}${C.dim}=active${C.reset}  ${C.mag}#n${C.reset}${C.dim}=pinned · switch: fleet use <acct>${C.reset}`
+    ? `${C.cyan}⇄${C.reset} ${C.dim}proxy :${port}${C.reset}  ${C.green}▶${C.reset}${C.dim}=active${C.reset}  ${C.mag}#n${C.reset}${switchHint}`
     : `${C.cyan}⇄${C.reset} ${C.dim}proxy :${port} ${C.red}down${C.reset}${C.dim} (usage below is live account data)${C.reset}`;
   const lines = [head];
   // Each window shows `label [bar] <until-reset>`. The reset is padded to a fixed
@@ -287,9 +310,10 @@ function proxyLines() {
   // no reset column — it is the last field and usually unmeasured anyway.
   const seg = (label, v, reset) =>
     `${C.dim}${label}${C.reset} ${bar(v, 9)} ${C.dim}${cell(untilOf(reset), 6)}${C.reset}`;
-  for (const a of accts) {
+  for (const [i, a] of accts.entries()) {
     const p = proxyByName.get(a.name);
     const active = up && a.name === _proxy.currentAccount;
+    const cur = _keys && i === _sel;
     const nm = (a.name || '?').split('@')[0];
     // per-account OAuth usage first, then proxy's observed quota (epoch ms there,
     // ISO strings in the OAuth payload — untilOf() parses either)
@@ -308,8 +332,14 @@ function proxyLines() {
       : p?.rateLimitedUntil ? ` ${C.red}⏸throttled${C.reset}`
       : a.expired ? ` ${C.yellow}tok?${C.reset}`
       : '';
-    lines.push(`  ${mark} ${cell(nm, 12)}  ${seg('5h', p5, r5)}  ${seg('wk', p7, r7)}  ${C.dim}opus${C.reset} ${bar(po, 9)}${pin}${state}`);
+    // The cursor replaces the leading blank, so a selected row costs no extra
+    // width — the box border stays put as the selection moves.
+    const lead = cur ? `${C.cyan}❯${C.reset}` : ' ';
+    const name = cur ? `${C.bold}${cell(nm, 12)}${C.reset}` : cell(nm, 12);
+    lines.push(`${lead} ${mark} ${name}  ${seg('5h', p5, r5)}  ${seg('wk', p7, r7)}  ${C.dim}opus${C.reset} ${bar(po, 9)}${pin}${state}`);
   }
+  const f = flashLine();
+  if (f) lines.push(`  ${f}`);
   return lines;
 }
 
@@ -378,7 +408,9 @@ function render(fill = false) {
   // under the table. One-shot `ls` (fill=false) just prints body+footer as-is.
   const footer = [
     '',
-    `${C.dim} ⚡=background(attach via 'claude agents')  ·  send: fleet send <id> "msg"  ·  spawn: fleet bg "task"  ·  acct: fleet use <a>  ·  Ctrl-C${C.reset}`,
+    _keys
+      ? `${C.dim} accounts: ${C.reset}${C.bold}↑/↓${C.reset}${C.dim} select  ${C.reset}${C.bold}Enter${C.reset}${C.dim} pin  ${C.reset}${C.bold}e${C.reset}${C.dim} on/off  ${C.reset}${C.bold}a${C.reset}${C.dim} auto  ${C.reset}${C.bold}r${C.reset}${C.dim} refresh  ·  send: fleet send <id> "msg"  ·  ${C.reset}${C.bold}q${C.reset}${C.dim} quit${C.reset}`
+      : `${C.dim} ⚡=background(attach via 'claude agents')  ·  send: fleet send <id> "msg"  ·  spawn: fleet bg "task"  ·  acct: fleet use <a>  ·  Ctrl-C${C.reset}`,
   ];
   // Pin the footer to the bottom in watch (fill=true). Two ways this scrolls if we're
   // naive — both make the footer visibly creep upward every frame:
@@ -427,9 +459,85 @@ function cmdWatch() {
   const tu = setInterval(refreshLimits, 60000); // refresh account limits every 60s
   const tp = setInterval(refreshProxy, 5000);   // proxy quota bars every 5s
   const tg = setInterval(() => { try { gcStaleDirs(); } catch { /* best-effort */ } }, 6 * 3600 * 1000); // sweep stale dirs every 6h
-  const quit = () => { clearInterval(t); clearInterval(tu); clearInterval(tp); clearInterval(tg); process.stdout.write(leave); process.exit(0); };
+  const quit = () => {
+    clearInterval(t); clearInterval(tu); clearInterval(tp); clearInterval(tg);
+    if (_keys) { try { process.stdin.setRawMode(false); } catch { /* already restored */ } process.stdin.pause(); }
+    process.stdout.write(leave);
+    process.exit(0);
+  };
   process.on('SIGINT', quit);
   process.on('exit', () => process.stdout.write(leave));
+
+  // ── arrow-key account control ──────────────────────────────────────────────
+  // Same keys as the teamclaude TUI (↑/↓ select, Enter pin, e enable/disable),
+  // so the two dashboards don't teach different muscle memory. Raw mode only
+  // when stdin is a real terminal — piped into a pager or a CI log, watch stays
+  // a read-only view instead of eating the input stream.
+  if (!process.stdin.isTTY) return;
+  _keys = true;
+  readline.emitKeypressEvents(process.stdin);
+  process.stdin.setRawMode(true);
+  process.stdin.resume();
+  // One action at a time: each is an HTTP round-trip, and a second Enter before
+  // the first returns would race two writers onto the same config.
+  const act = async (action, label) => {
+    if (_busy) return;
+    const accts = proxyAccounts();
+    const name = accts[_sel]?.name;
+    if (action !== 'auto' && !name) { flash(`${C.dim}no account selected${C.reset}`); draw(); return; }
+    _busy = true;
+    flash(`${C.dim}⟳ ${label}…${C.reset}`, 30000);
+    draw();
+    const r = await applyAccountAction(action, name);
+    _busy = false;
+    flash(r.ok
+      ? `${C.green}✓${C.reset} ${label}${r.applied === 'config' ? `  ${C.dim}(proxy down — saved to config)${C.reset}` : ''}`
+      : `${C.red}✗${C.reset} ${label} — ${r.error || 'failed'}`);
+    await refreshProxy();
+    draw();
+  };
+  process.stdin.on('keypress', (str, key) => {
+    if (!key) return;
+    if (key.ctrl && key.name === 'c') return quit();
+    const accts = proxyAccounts();
+    const live = (_proxy?.accounts || []).find((x) => x.name === accts[_sel]?.name);
+    const intent = accountKeyIntent(key.name, { count: accts.length, sel: _sel, enabled: live?.enabled });
+    switch (intent.type) {
+      case 'quit': return quit();
+      case 'move': _sel = intent.sel; draw(); return;
+      case 'refresh': refreshProxy().then(draw); refreshLimits().then(draw); return;
+      case 'act': {
+        const name = accts[_sel]?.name;
+        const label = intent.action === 'pin' ? `pinned ${name} (#0, others → auto)`
+          : intent.action === 'auto' ? 'cleared pins → auto rotation'
+          : `${intent.action}d ${name}`;
+        return void act(intent.action, label);
+      }
+      default: return;
+    }
+  });
+}
+
+/**
+ * Map a keypress to what the dashboard should do. Split out as a pure function
+ * because the alternative — driving a real PTY — isn't testable here, and the
+ * parts that actually break (wrap-around at the list edges, which way `e`
+ * toggles, an empty account list) are all in this mapping.
+ * `enabled` is the SELECTED account's live enabled flag; undefined means unknown,
+ * which is treated as enabled (the proxy's own default) so `e` turns it off.
+ */
+export function accountKeyIntent(name, { count = 0, sel = 0, enabled } = {}) {
+  const wrap = (i) => (count ? ((i % count) + count) % count : 0);
+  switch (name) {
+    case 'up': case 'k': return count ? { type: 'move', sel: wrap(sel - 1) } : { type: 'none' };
+    case 'down': case 'j': return count ? { type: 'move', sel: wrap(sel + 1) } : { type: 'none' };
+    case 'return': case 'enter': case 's': return count ? { type: 'act', action: 'pin' } : { type: 'none' };
+    case 'e': return count ? { type: 'act', action: enabled === false ? 'enable' : 'disable' } : { type: 'none' };
+    case 'a': return { type: 'act', action: 'auto' };   // clearing pins needs no selection
+    case 'r': return { type: 'refresh' };
+    case 'q': case 'escape': return { type: 'quit' };
+    default: return { type: 'none' };
+  }
 }
 
 function cmdSend(prefix, text) {
