@@ -174,7 +174,7 @@ function fleetUsageLine() {
     seg('opus', agg('opusWeeklyPercent', null, 'opusWeeklyResetsAt', null)),
   ].filter(Boolean);
   if (!parts.length) return null;
-  return `${C.dim}⏳${C.reset} ${C.bold}Σ${accts.length}${C.reset} ${parts.join('  ')}  ${C.dim}(평균 · 리셋=최근접)${C.reset}`;
+  return `${C.dim}⏳${C.reset} ${C.bold}avg×${accts.length}${C.reset} ${parts.join('  ')}  ${C.dim}(reset=soonest)${C.reset}`;
 }
 
 // --- fuse official agents with hook data ---
