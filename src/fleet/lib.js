@@ -287,6 +287,77 @@ export function fetchProxyStatus(timeoutMs = 1200) {
   });
 }
 
+// Recent proxy routing straight from the server's in-memory activity ring
+// (GET /teamclaude/activity), replacing the old parse of the `--log-to` sink.
+// Returns newest-first [{ time:'HH:MM:SS', method, path, account }] — the same
+// shape the ACTIVITY region renders. Empty on any failure, including a 404 from
+// a teamclaude older than the endpoint: no log-parsing fallback, so a stale
+// server shows an empty region rather than silently different data.
+export function fetchProxyActivity(n = 12, timeoutMs = 1200) {
+  return new Promise((resolve) => {
+    const req = http.get({
+      host: 'localhost', port: teamclaudePort(),
+      path: '/teamclaude/activity', timeout: timeoutMs,
+    }, (res) => {
+      let d = '';
+      res.on('data', (c) => { d += c; });
+      res.on('end', () => {
+        if (res.statusCode !== 200) return resolve([]);
+        let events;
+        try { events = JSON.parse(d).events; } catch { return resolve([]); }
+        if (!Array.isArray(events)) return resolve([]);
+        const out = [];
+        for (const e of events) {                    // already newest-first
+          if (out.length >= n) break;
+          if (!e?.account) continue;                 // never routed (rejected before pick)
+          const path = String(e.path || '');
+          // count_tokens preflights dominate — one per message roundtrip — and
+          // would bury the /v1/messages inference the user actually watches.
+          if (path.includes('/count_tokens')) continue;
+          const t = new Date(e.ts);
+          const time = Number.isNaN(t.getTime()) ? '--:--:--' : t.toTimeString().slice(0, 8);
+          out.push({ time, method: e.method || '?', path, account: e.account });
+        }
+        resolve(out);
+      });
+    });
+    req.on('error', () => resolve([]));
+    req.on('timeout', () => { req.destroy(); resolve([]); });
+  });
+}
+
+// Send one command to the proxy's account control plane
+// (POST /teamclaude/accounts) — applies to the LIVE server and persists to its
+// config, so no restart. Resolves { ok, status } or { ok:false, error, code }.
+export function postProxyAccounts(body, timeoutMs = 4000) {
+  return new Promise((resolve) => {
+    const payload = Buffer.from(JSON.stringify(body));
+    const req = http.request({
+      host: 'localhost', port: teamclaudePort(),
+      path: '/teamclaude/accounts', method: 'POST', timeout: timeoutMs,
+      headers: { 'content-type': 'application/json', 'content-length': payload.length },
+    }, (res) => {
+      let d = '';
+      res.on('data', (c) => { d += c; });
+      res.on('end', () => {
+        let j = null;
+        try { j = JSON.parse(d); } catch { /* non-JSON error page */ }
+        if (res.statusCode === 200 && j) return resolve({ ok: true, status: j });
+        resolve({
+          ok: false,
+          code: res.statusCode,
+          error: j?.error || (res.statusCode === 404
+            ? 'running proxy predates the control endpoint — restart it (teamclaude restart)'
+            : `proxy returned ${res.statusCode}`),
+        });
+      });
+    });
+    req.on('error', (e) => resolve({ ok: false, error: e.message }));
+    req.on('timeout', () => { req.destroy(); resolve({ ok: false, error: 'control request timed out' }); });
+    req.end(payload);
+  });
+}
+
 // Start `teamclaude server` detached unless one already answers. Only called
 // from explicit entry points (dashboard start, bg spawn) — never from a poll
 // loop, so a deliberate `teamclaude stop` isn't fought.
@@ -295,14 +366,13 @@ export async function ensureProxyServer() {
   const before = await fetchProxyStatus();
   if (before) return { running: true, started: false, status: before };
   const logPath = join(FLEET_ROOT, 'teamclaude-server.log');
-  ensureDir(PROXY_LOG_DIR);                        // --log-to sink for the routing tail
   try {
     // shell:true passes the redirect line verbatim (cmd /d /s /c … on Windows,
     // sh -c … elsewhere). An args-array spawn would backslash-escape the inner
     // quotes, which cmd does not understand — the server then silently never starts.
-    // --log-to writes one file per proxied request (gated on logDir only, not TTY),
-    // which readProxyRouting() tails for the ACTIVITY region.
-    spawn(`teamclaude server --log-to "${PROXY_LOG_DIR}" > "${logPath}" 2>&1`,
+    // No --log-to: the ACTIVITY region reads the server's in-memory activity ring
+    // over HTTP now, so there's no reason to write a file per proxied request.
+    spawn(`teamclaude server > "${logPath}" 2>&1`,
       { shell: true, detached: true, stdio: 'ignore', windowsHide: true }).unref();
   } catch (e) {
     return { running: false, started: false, error: e.message };
@@ -316,12 +386,12 @@ export async function ensureProxyServer() {
 }
 
 // --- account SELECTION on the fleet-managed (headless) proxy ---
-// The proxy fleet spawns is detached (no TTY) → it has NO interactive TUI, so the
-// only in-server path that hot-applies config edits (the TUI 'R' → syncAccountsFromDisk)
-// is unreachable, and teamclaude exposes no HTTP mutation endpoint. Therefore a
-// `priority`/`enabled` change only takes effect after a server RESTART. We make that
-// restart atomic (see applyProxyAccountChange) so a session that itself routes through
-// :3456 never straddles the downtime across a model turn.
+// A running proxy applies the change over its HTTP control plane (POST
+// /teamclaude/accounts): it mutates the live AccountManager AND persists to the
+// config in one call, so nothing restarts and a session routing through :3456
+// never sees downtime. Only when the proxy is DOWN do we edit the config file
+// ourselves — with no server up there is no token-refresh writer to race, and
+// the next start reads what we wrote.
 
 // Write teamclaude's config in ITS on-disk format (2-space JSON + trailing newline,
 // mode 0600), atomically (tmp+rename) so a reader never sees a half-written file.
@@ -343,41 +413,46 @@ export function listProxyAccounts() {
   }));
 }
 
-// Targeted stop: `teamclaude stop` signals ONLY the server pid recorded in
-// teamclaude.server.json — never a broad node sweep (protects this very process).
-// Then poll /status until the port stops answering, so a relaunch can't collide
-// with the still-dying server. Returns { wasUp, released }.
-async function stopProxyAndWaitReleased() {
-  if (!(await fetchProxyStatus(600))) return { wasUp: false, released: true };
-  try {
-    // shell:true → `teamclaude` resolves via PATH (the .cmd shim on Windows).
-    spawnSync('teamclaude stop', { shell: true, encoding: 'utf8', timeout: 15000, windowsHide: true });
-  } catch { /* fall through to the poll; maybe it died anyway */ }
-  for (let i = 0; i < 25; i++) {                 // ~5s for a clean port release
-    await new Promise((r) => setTimeout(r, 200));
-    if (!(await fetchProxyStatus(600))) return { wasUp: true, released: true };
-  }
-  return { wasUp: true, released: false };
-}
-
-// Apply an account-selection edit to the headless proxy, atomically:
-//   stop → confirm port released → (server now down, so NO token-refresh writer to
-//   race) read-modify-write config → detached relaunch (inherits --log-to) → confirm
-//   listening. `mutate(accounts)` edits the accounts array in place (pin/auto/toggle).
-// Token fields are never touched here → teamclaude's rotating refresh token stays
-// intact (READ-ONLY contract). Returns { ok, relaunched, wasUp, status, error }.
+// Edit the accounts array in teamclaude's config file directly. Only used while
+// the proxy is DOWN (see applyAccountAction) — a running server owns the file
+// through its own atomic re-read-then-write, and a blind write here would race
+// its token refreshes. `mutate(accounts)` edits in place. Token fields are never
+// touched → teamclaude's rotating refresh token stays intact (READ-ONLY contract).
 export async function applyProxyAccountChange(mutate) {
   if (!existsSync(TEAMCLAUDE_CONFIG)) return { ok: false, error: 'teamclaude not configured' };
-  const { wasUp, released } = await stopProxyAndWaitReleased();
-  if (wasUp && !released) {
-    return { ok: false, error: `proxy on :${teamclaudePort()} would not stop — config left unchanged` };
-  }
   const cfg = readJSON(TEAMCLAUDE_CONFIG);
   if (!cfg || !Array.isArray(cfg.accounts)) return { ok: false, error: 'teamclaude config unreadable' };
   try { mutate(cfg.accounts); } catch (e) { return { ok: false, error: `mutate failed: ${e.message}` }; }
   try { writeTeamclaudeConfig(cfg); } catch (e) { return { ok: false, error: `config write failed: ${e.message}` }; }
-  const r = await ensureProxyServer();           // detached relaunch (+ poll listening)
-  return { ok: !!r.running, relaunched: !!r.started, wasUp, status: r.status || null, error: r.error };
+  return { ok: true };
+}
+
+// The config edit equivalent of each control-plane action, for the proxy-down path.
+function accountMutator(action, name) {
+  switch (action) {
+    case 'auto':    return (accts) => { for (const a of accts) delete a.priority; };
+    case 'pin':     return (accts) => { for (const a of accts) { if (a.name === name) a.priority = 0; else delete a.priority; } };
+    case 'disable': return (accts) => { const a = accts.find((x) => x.name === name); if (a) a.enabled = false; };
+    case 'enable':  return (accts) => { const a = accts.find((x) => x.name === name); if (a) a.enabled = true; };
+    default:        return null;
+  }
+}
+
+// Apply an account-selection change by the best available route: the running
+// proxy's control plane (instant, no downtime) or, when it's down, a direct
+// config edit the next start will read. Returns
+// { ok, applied:'http'|'config', status, error }.
+export async function applyAccountAction(action, name) {
+  const mutate = accountMutator(action, name);
+  if (!mutate) return { ok: false, error: `unknown action "${action}"` };
+  if (await fetchProxyStatus(600)) {
+    const r = await postProxyAccounts(name ? { action, name } : { action });
+    return r.ok
+      ? { ok: true, applied: 'http', status: r.status }
+      : { ok: false, applied: 'http', error: r.error };
+  }
+  const r = await applyProxyAccountChange(mutate);
+  return { ...r, applied: 'config', status: null };
 }
 
 // Per-account usage via each account's OWN OAuth token, straight from the same

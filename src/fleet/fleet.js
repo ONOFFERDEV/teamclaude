@@ -22,7 +22,7 @@ import {
   pushInbox, shortId, unreadCount, instanceDir, labelFromCwd,
   getUsageLimits, tokenStats,
   fetchProxyStatus, ensureProxyServer, teamclaudePort, getProxyAccountsUsage,
-  readProxyRouting, listProxyAccounts, applyProxyAccountChange,
+  fetchProxyActivity, listProxyAccounts, applyAccountAction,
 } from './lib.js';
 
 const C = {
@@ -202,9 +202,10 @@ let _acctUsage = [];
 let _routing = [];
 async function refreshProxy() {
   try {
-    const [status, usage] = await Promise.all([fetchProxyStatus(), getProxyAccountsUsage()]);
-    _proxy = status; _acctUsage = usage;
-    _routing = readProxyRouting(12);            // per-request routing tail (sync, local files)
+    const [status, usage, routing] = await Promise.all([
+      fetchProxyStatus(), getProxyAccountsUsage(), fetchProxyActivity(12),
+    ]);
+    _proxy = status; _acctUsage = usage; _routing = routing;
   } catch { /* keep last good */ }
 }
 
@@ -291,10 +292,10 @@ function render(fill = false) {
 
   // ── ACTIVITY region ─────────────────────────────────────────────────────────
   // A live tail of the teamclaude proxy's per-request routing: which upstream call
-  // was sent to which rotating Max account. Fed by readProxyRouting(), which parses
-  // teamclaude's `--log-to` sink (one file per proxied request). Newest first, each
-  // line reads as `HH:MM:SS  <METHOD> <path> → <account>`. Empty until traffic flows
-  // through the proxy (or if teamclaude was started without our --log-to sink).
+  // was sent to which rotating Max account. Fed by fetchProxyActivity(), i.e. the
+  // server's own in-memory activity ring over HTTP. Newest first, each line reads
+  // as `HH:MM:SS  <METHOD> <path> → <account>`. Empty until traffic flows through
+  // the proxy (or if the proxy is down / predates the endpoint).
   out.push('');
   const aLabel = ` ACTIVITY · proxy routing · ${_routing.length} recent `;
   out.push(`${C.cyan}${C.bold} ACTIVITY${C.reset}${C.dim} · proxy routing · ${_routing.length} recent ${'─'.repeat(Math.max(1, W - vlen(aLabel)))}${C.reset}`);
@@ -403,15 +404,20 @@ async function cmdBg(task, cwd) {
 
 // ── account selection ────────────────────────────────────────────────────────
 // Pick / pin / toggle which Max account the teamclaude proxy routes through, right
-// from fleet. Applying a change RESTARTS the headless proxy atomically (the detached
-// server has no TUI hot-reload) — see applyProxyAccountChange() in lib.mjs. Default
-// verb for `fleet use <acct>` is PIN (priority 0, others → auto): least destructive,
-// keeps the rest as use-or-lose fallback. `auto` clears all pins.
+// from fleet. A running proxy applies the change in place over its control plane —
+// no restart, no downtime; a stopped one just gets its config edited (see
+// applyAccountAction() in lib.js). Default verb for `fleet use <acct>` is PIN
+// (priority 0, others → auto): least destructive, keeps the rest as use-or-lose
+// fallback. `auto` clears all pins.
 function reportApply(r, what) {
   if (!r.ok) { console.error(`✗ ${what} — ${r.error || 'failed'}`); process.exit(1); }
-  const act = r.status?.currentAccount ? ` · active: ${r.status.currentAccount}` : '';
   console.log(`✓ ${what}`);
-  console.log(`  proxy ${r.relaunched ? 'restarted' : (r.wasUp ? 'running' : 'started')} on :${teamclaudePort()}${act}`);
+  if (r.applied === 'http') {
+    const act = r.status?.currentAccount ? ` · active: ${r.status.currentAccount}` : '';
+    console.log(`  proxy :${teamclaudePort()}에 즉시 적용됨 (재기동 없음)${act}`);
+  } else {
+    console.log('  프록시가 꺼져 있어 설정에만 기록 — 다음 기동 때 적용됩니다');
+  }
 }
 
 async function cmdAccount(sub, arg) {
@@ -454,7 +460,7 @@ async function cmdAccount(sub, arg) {
   const verb0 = String(sub).toLowerCase();
   // `fleet use auto|clear|none` → drop every pin, pure use-or-lose rotation
   if (['auto', 'clear', 'none'].includes(verb0)) {
-    const r = await applyProxyAccountChange((accts) => { for (const a of accts) delete a.priority; });
+    const r = await applyAccountAction('auto');
     return reportApply(r, 'cleared pins → auto (use-or-lose rotation)');
   }
 
@@ -474,28 +480,22 @@ async function cmdAccount(sub, arg) {
   const name = m[0].name;
 
   if (verb === 'pin') {
-    const r = await applyProxyAccountChange((accts) => {
-      for (const a of accts) { if (a.name === name) a.priority = 0; else delete a.priority; }
-    });
+    const r = await applyAccountAction('pin', name);
     return reportApply(r, `pinned ${name} (#0; others → auto)`);
   }
   if (verb === 'disable' || verb === 'off') {
-    const r = await applyProxyAccountChange((accts) => {
-      const a = accts.find((x) => x.name === name); if (a) a.enabled = false;
-    });
+    const r = await applyAccountAction('disable', name);
     return reportApply(r, `disabled ${name} (out of rotation)`);
   }
   // enable / on
-  const r = await applyProxyAccountChange((accts) => {
-    const a = accts.find((x) => x.name === name); if (a) a.enabled = true;
-  });
+  const r = await applyAccountAction('enable', name);
   return reportApply(r, `enabled ${name} (back in rotation)`);
 }
 
 // ── interactive account picker ───────────────────────────────────────────────
 // `fleet use` with no arg → a raw-mode picker: ↑/↓ move a cursor over the proxy
 // accounts (+ an "auto" row), Enter PINS the highlighted account (priority 0,
-// others → auto) and atomically restarts the headless proxy, q/Esc/Ctrl-C cancels.
+// others → auto) applied live on the running proxy, q/Esc/Ctrl-C cancels.
 // Kept OUT of the live `watch` monitor on purpose (watch is a passive alt-screen
 // redraw loop; a blocking cursor would fight the 1s tick). Renders in the normal
 // buffer (no alt-screen) so the ✓/✗ result survives in scrollback after exit.
@@ -568,16 +568,14 @@ async function cmdPick() {
       if (n === 'return' || n === 'enter') {
         cleanup();
         const r = rows[sel];
-        process.stdout.write(`${C.dim}⟳ 적용 중… (프록시 stop→편집→재기동)${C.reset}\n`);
+        process.stdout.write(`${C.dim}⟳ 적용 중…${C.reset}\n`);
         let res, what;
         if (r.kind === 'auto') {
-          res = await applyProxyAccountChange((accts) => { for (const a of accts) delete a.priority; });
+          res = await applyAccountAction('auto');
           what = 'cleared pins → auto (use-or-lose rotation)';
         } else {
           const name = r.a.name;
-          res = await applyProxyAccountChange((accts) => {
-            for (const a of accts) { if (a.name === name) a.priority = 0; else delete a.priority; }
-          });
+          res = await applyAccountAction('pin', name);
           what = `pinned ${name} (#0; others → auto)`;
         }
         reportApply(res, what);                        // exits 1 on failure; logs ✓ on success
