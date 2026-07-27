@@ -136,6 +136,47 @@ function usageLine(u) {
   return `${C.dim}⏳${C.reset} ${parts.join('  ')}${tag ? '  ' + tag : ''}`;
 }
 
+// Fleet-wide aggregate of every ENABLED proxy account's rate limits, shown in
+// the header instead of the single logged-in account when the proxy pool is
+// known. % = equal-weight mean per window (the pool is same-tier Max accounts);
+// reset = the SOONEST among the pool (when the next slice of capacity returns).
+// Per-account OAuth usage first, proxy-observed quota as fallback — same
+// precedence as proxyLines(). Returns null when no accounts → caller falls
+// back to usageLine(_limits).
+function fleetUsageLine() {
+  const proxyByName = new Map((_proxy?.accounts || []).map((a) => [a.name, a]));
+  const accts = (_acctUsage.length ? _acctUsage
+    : (_proxy?.accounts || []).map((a) => ({ name: a.name, usage: null })))
+    .filter((a) => proxyByName.get(a.name)?.enabled !== false);
+  if (!accts.length) return null;
+  const agg = (uKey, qKey, rKey, qrKey) => {
+    const vs = [], rs = [];
+    for (const a of accts) {
+      let v = a.usage?.[uKey];
+      const q = qKey ? proxyByName.get(a.name)?.quota : null;
+      if (v == null && q?.[qKey] != null) v = Math.round(q[qKey] * 100);
+      if (v != null) vs.push(v);
+      const r = a.usage?.[rKey] ?? (qrKey ? proxyByName.get(a.name)?.quota?.[qrKey] : null);
+      if (r) rs.push(new Date(r).getTime());     // ISO string or epoch ms — both parse
+    }
+    if (!vs.length) return null;
+    return {
+      p: Math.round(vs.reduce((s, v) => s + v, 0) / vs.length),
+      reset: rs.length ? Math.min(...rs) : null,
+    };
+  };
+  const seg = (label, s) => s
+    ? `${C.dim}${label}${C.reset} ${bar(s.p, 8)}${s.reset ? ` ${C.dim}${untilOf(s.reset)}${C.reset}` : ''}`
+    : '';
+  const parts = [
+    seg('5h', agg('fiveHourPercent', 'unified5h', 'fiveHourResetsAt', 'unified5hReset')),
+    seg('wk', agg('weeklyPercent', 'unified7d', 'weeklyResetsAt', 'unified7dReset')),
+    seg('opus', agg('opusWeeklyPercent', null, 'opusWeeklyResetsAt', null)),
+  ].filter(Boolean);
+  if (!parts.length) return null;
+  return `${C.dim}⏳${C.reset} ${C.bold}Σ${accts.length}${C.reset} ${parts.join('  ')}  ${C.dim}(평균 · 리셋=최근접)${C.reset}`;
+}
+
 // --- fuse official agents with hook data ---
 function dispState(a, h) {
   const hookFresh = h.updated_at && (Date.now() - new Date(h.updated_at).getTime() < 60000);
@@ -253,7 +294,7 @@ function render(fill = false) {
   const summary = order.filter((s) => counts[s])
     .map((s) => `${META[s].icon} ${META[s].c}${counts[s]} ${s}${C.reset}`).join('  ') || `${C.dim}none${C.reset}`;
   out.push(`${C.cyan}│${C.reset}  ${summary}${' '.repeat(Math.max(0, W - 4 - vlen(summary)))}${C.cyan}│${C.reset}`);
-  const usage = usageLine(_limits);
+  const usage = fleetUsageLine() || usageLine(_limits);
   out.push(`${C.cyan}│${C.reset}  ${usage}${' '.repeat(Math.max(0, W - 4 - vlen(usage)))}${C.cyan}│${C.reset}`);
   for (const line of proxyLines()) {
     out.push(`${C.cyan}│${C.reset}  ${line}${' '.repeat(Math.max(0, W - 4 - vlen(line)))}${C.cyan}│${C.reset}`);
