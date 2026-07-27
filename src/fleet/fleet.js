@@ -258,17 +258,24 @@ function proxyLines() {
     ? `${C.cyan}⇄${C.reset} ${C.dim}proxy :${port}${C.reset}  ${C.green}▶${C.reset}${C.dim}=active${C.reset}  ${C.mag}#n${C.reset}${C.dim}=pinned · switch: fleet use <acct>${C.reset}`
     : `${C.cyan}⇄${C.reset} ${C.dim}proxy :${port} ${C.red}down${C.reset}${C.dim} (usage below is live account data)${C.reset}`;
   const lines = [head];
-  const seg = (label, v) => `${C.dim}${label}${C.reset} ${bar(v, 9)}`;
+  // Each window shows `label [bar] <until-reset>`. The reset is padded to a fixed
+  // width (blank when unknown) so every account's columns stay aligned. Opus has
+  // no reset column — it is the last field and usually unmeasured anyway.
+  const seg = (label, v, reset) =>
+    `${C.dim}${label}${C.reset} ${bar(v, 9)} ${C.dim}${cell(untilOf(reset), 6)}${C.reset}`;
   for (const a of accts) {
     const p = proxyByName.get(a.name);
     const active = up && a.name === _proxy.currentAccount;
     const nm = (a.name || '?').split('@')[0];
-    // per-account OAuth usage first, then proxy's observed quota
+    // per-account OAuth usage first, then proxy's observed quota (epoch ms there,
+    // ISO strings in the OAuth payload — untilOf() parses either)
     let p5 = a.usage?.fiveHourPercent;
     let p7 = a.usage?.weeklyPercent;
     const po = a.usage?.opusWeeklyPercent;
     if (p5 == null && p?.quota?.unified5h != null) p5 = Math.round(p.quota.unified5h * 100);
     if (p7 == null && p?.quota?.unified7d != null) p7 = Math.round(p.quota.unified7d * 100);
+    const r5 = a.usage?.fiveHourResetsAt ?? p?.quota?.unified5hReset ?? null;
+    const r7 = a.usage?.weeklyResetsAt ?? p?.quota?.unified7dReset ?? null;
     const mark = active ? `${C.green}▶${C.reset}` : ' ';
     // pinned-preference rank (config `priority`, 0 = most preferred). Shown so the
     // user can see which account `fleet use` has pinned vs which are use-or-lose.
@@ -277,7 +284,7 @@ function proxyLines() {
       : p?.rateLimitedUntil ? ` ${C.red}⏸throttled${C.reset}`
       : a.expired ? ` ${C.yellow}tok?${C.reset}`
       : '';
-    lines.push(`  ${mark} ${cell(nm, 12)}  ${seg('5h', p5)}  ${seg('wk', p7)}  ${seg('opus', po)}${pin}${state}`);
+    lines.push(`  ${mark} ${cell(nm, 12)}  ${seg('5h', p5, r5)}  ${seg('wk', p7, r7)}  ${C.dim}opus${C.reset} ${bar(po, 9)}${pin}${state}`);
   }
   return lines;
 }
