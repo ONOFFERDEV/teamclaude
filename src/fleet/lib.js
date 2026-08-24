@@ -207,6 +207,101 @@ export function tokenStats(id) {
   return stats;
 }
 
+// --- Codex (OpenAI) rate limits ---
+// Codex has no "get my quota" endpoint, and unlike Anthropic there is no OAuth
+// usage API to call either: the numbers only ride along with real inference, as
+// a `token_count` event carrying `rate_limits` inside the session rollout. So
+// the freshest figure available offline is the last such event in the newest
+// rollout — a SNAPSHOT from whenever codex last ran, NOT live state. The parsed
+// result carries `observedAt` so the caller can show its age; a bare percentage
+// would read as current when it can be days stale.
+const CODEX_HOME = process.env.CODEX_HOME || join(homedir(), '.codex');
+const CODEX_SESSIONS = join(CODEX_HOME, 'sessions');
+
+// Scan newest-to-oldest for the last rate_limits payload and normalize it.
+// Exported for tests: pure string in, plain object out (no ~/.codex needed).
+export function parseCodexRateLimits(text) {
+  const lines = String(text || '').split('\n');
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const l = lines[i];
+    if (!l || l.indexOf('"rate_limits"') === -1) continue;
+    let o; try { o = JSON.parse(l); } catch { continue; }
+    const rl = o.payload && o.payload.rate_limits;
+    if (!rl) continue;
+    // `resets_at` is epoch SECONDS here, while the Anthropic side of this
+    // dashboard deals in ISO strings and teamclaude quota in epoch MILLIseconds.
+    // Normalize on the way out or every consumer renders 1970 — the same unit
+    // trap `normalizeExpiresAt` exists for upstream.
+    const win = (w) => (w && w.used_percent != null) ? {
+      percent: w.used_percent,
+      windowMinutes: w.window_minutes ?? null,
+      resetsAt: w.resets_at ? w.resets_at * 1000 : null,
+    } : null;
+    const primary = win(rl.primary), secondary = win(rl.secondary);
+    if (!primary && !secondary) continue;        // block present but no window measured
+    return {
+      primary, secondary,
+      planType: rl.plan_type || null,
+      credits: rl.credits || null,
+      reachedType: rl.rate_limit_reached_type || null,
+      observedAt: o.timestamp ? new Date(o.timestamp).getTime() : null,
+    };
+  }
+  return null;
+}
+
+// sessions/YYYY/MM/DD/rollout-<iso>-<uuid>.jsonl — the tree gains a directory
+// per day forever, so descend newest-name-first (zero-padded names sort
+// chronologically) and stop at the first day holding a rollout, rather than
+// walking the whole history every tick.
+function newestCodexRollout() {
+  const dirsDesc = (dir) => {
+    try {
+      return readdirSync(dir, { withFileTypes: true })
+        .filter((d) => d.isDirectory()).map((d) => d.name).sort().reverse();
+    } catch { return []; }
+  };
+  for (const y of dirsDesc(CODEX_SESSIONS)) {
+    for (const m of dirsDesc(join(CODEX_SESSIONS, y))) {
+      for (const d of dirsDesc(join(CODEX_SESSIONS, y, m))) {
+        const dir = join(CODEX_SESSIONS, y, m, d);
+        let names;
+        try { names = readdirSync(dir).filter((f) => f.endsWith('.jsonl')); } catch { continue; }
+        // Within a day the newest NAME is not the newest WRITE — a session opened
+        // in the morning keeps appending past one opened at noon — so use mtime.
+        let best = null;
+        for (const f of names) {
+          const p = join(dir, f);
+          try {
+            const st = statSync(p);
+            if (!best || st.mtimeMs > best.mtime) best = { path: p, mtime: st.mtimeMs, size: st.size };
+          } catch { /* vanished mid-scan */ }
+        }
+        if (best) return best;
+      }
+    }
+  }
+  return null;
+}
+
+const _codexCache = { path: null, mtime: -1, value: null };
+
+// Newest on-disk codex quota snapshot, or null when codex has never run here.
+// mtime-cached, so the watch loop re-parses only after an actual codex turn.
+export function getCodexUsage() {
+  const f = newestCodexRollout();
+  if (!f) return null;
+  if (_codexCache.path === f.path && _codexCache.mtime === f.mtime) return _codexCache.value;
+  let v = parseCodexRateLimits(readTail(f.path, f.size, TAIL_BYTES));
+  if (!v && f.size > TAIL_BYTES) {
+    // Tail window held no rate_limits (very long session) — pay one full read;
+    // the mtime cache means this can't repeat on an unchanged file.
+    try { v = parseCodexRateLimits(readFileSync(f.path, 'utf8')); } catch { /* keep null */ }
+  }
+  _codexCache.path = f.path; _codexCache.mtime = f.mtime; _codexCache.value = v;
+  return v;
+}
+
 // --- account-level rate limits (5h / weekly quota) ---
 // Unlike per-session tokens, the rate limit is account-wide and lives ONLY in
 // Anthropic's OAuth usage API (no local file holds the live number). We call the

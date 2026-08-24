@@ -8,6 +8,11 @@ const RESET = `${ESC}0m`;
 const BOLD = `${ESC}1m`;
 const DIM = `${ESC}2m`;
 
+const JAMO_KEY_MAP = {
+  'ㅂ': 'q', 'ㅁ': 'a', 'ㄲ': 'R', 'ㅏ': 'k', 'ㅓ': 'j',
+  'ㄴ': 's', 'ㄷ': 'e', 'ㅐ': 'o', 'ㅇ': 'd', 'ㅊ': 'c',
+};
+
 const bold = s => `${BOLD}${s}${RESET}`;
 const dim = s => `${DIM}${s}${RESET}`;
 const fg = (c, s) => `${ESC}${c}m${s}${RESET}`;
@@ -287,6 +292,11 @@ export class TUI {
 
   _key(k) {
     if (k === 'ctrl-c') { this.stop(); this.onQuit?.(); return; }
+
+    // Korean IME mode delivers letter keys as jamo; arrows/Enter/Esc are unaffected.
+    if (this.mode === 'normal' || this.mode === 'select' || this.mode === 'order') {
+      k = JAMO_KEY_MAP[k] || k;
+    }
 
     switch (this.mode) {
       case 'normal': this._keyNormal(k); break;

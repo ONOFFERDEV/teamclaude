@@ -1,10 +1,17 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { accountKeyIntent } from '../src/fleet/fleet.js';
+import { accountKeyIntent, keyNameOf } from '../src/fleet/fleet.js';
 
 // The dashboard's arrow-key controls need a real terminal to exercise end to
 // end, so the part that actually breaks — where the cursor lands and which
 // action a key means — is split into this pure mapping and pinned here.
+
+test('Korean IME jamo resolve to dashboard key names', () => {
+  assert.equal(keyNameOf('ㄷ', { name: undefined }), 'e');
+  assert.equal(keyNameOf('e', { name: 'e' }), 'e');
+  assert.equal(keyNameOf('ㅁ', {}), 'a');
+  assert.equal(keyNameOf('ㅋ', {}), undefined);
+});
 
 test('arrows move the cursor and wrap at both ends', () => {
   assert.deepEqual(accountKeyIntent('down', { count: 3, sel: 0 }), { type: 'move', sel: 1 });

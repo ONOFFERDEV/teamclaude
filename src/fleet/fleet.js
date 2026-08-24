@@ -19,7 +19,7 @@ import readline from 'node:readline';
 import {
   listInstances, listAgents, spawnBackgroundAgent, gcStaleDirs,
   pushInbox, shortId, unreadCount, labelFromCwd,
-  getUsageLimits, tokenStats,
+  getUsageLimits, tokenStats, getCodexUsage,
   fetchProxyStatus, ensureProxyServer, teamclaudePort, getProxyAccountsUsage,
   fetchProxyActivity, listProxyAccounts, applyAccountAction,
 } from './lib.js';
@@ -201,6 +201,38 @@ function fleetUsageLine() {
   return `${C.dim}⏳${C.reset} ${C.bold}avg×${accts.length}${C.reset} ${parts.join('  ')}  ${C.dim}(reset=soonest)${C.reset}`;
 }
 
+// Window label derived from its length in minutes: 300 → 5h, 10080 → wk. Codex
+// reports the window rather than naming it, and the shape differs by plan
+// (weekly-only on Plus; a 5h primary appears on others), so nothing is hardcoded.
+export function codexWinLabel(m) {
+  if (!m) return 'quota';
+  if (m === 10080) return 'wk';
+  if (m % 10080 === 0) return `${m / 10080}wk`;
+  if (m % 1440 === 0) return `${m / 1440}d`;
+  if (m % 60 === 0) return `${m / 60}h`;
+  return `${m}m`;
+}
+
+// Codex (OpenAI) usage. Unlike the Anthropic rows this is NOT live — it is the
+// snapshot the last codex run left in its session rollout (there is no usage
+// endpoint to poll), so the observation age is always rendered beside it.
+// Deliberately no emoji marker: an ASCII label keeps this line clear of the
+// BMP-width class of box-drift bugs charW() exists to fix.
+function codexLine() {
+  const c = _codex;
+  if (!c) return null;
+  const seg = (w) => {
+    if (!w) return '';
+    const r = untilOf(w.resetsAt);
+    return `${C.dim}${codexWinLabel(w.windowMinutes)}${C.reset} ${bar(w.percent, 8)}${r ? ` ${C.dim}${r}${C.reset}` : ''}`;
+  };
+  const parts = [seg(c.primary), seg(c.secondary)].filter(Boolean);
+  if (!parts.length) return null;
+  const plan = c.planType ? ` ${C.dim}${c.planType}${C.reset}` : '';
+  const hit = c.reachedType ? `  ${C.red}limited:${c.reachedType}${C.reset}` : '';
+  return `${C.mag}codex${C.reset}${plan}  ${parts.join('  ')}${hit}  ${C.dim}*${ageOf(c.observedAt)} old${C.reset}`;
+}
+
 // --- fuse official agents with hook data ---
 function dispState(a, h) {
   const hookFresh = h.updated_at && (Date.now() - new Date(h.updated_at).getTime() < 60000);
@@ -250,6 +282,11 @@ function buildRows() {
 // Account rate-limit snapshot, refreshed out-of-band so render() stays sync.
 let _limits = null;
 async function refreshLimits() { try { _limits = await getUsageLimits(); } catch { /* keep last */ } }
+
+// Codex quota is a local file read (no network), but it still walks the session
+// tree, so it rides the 5s tick rather than every 1s frame.
+let _codex = null;
+function refreshCodex() { try { _codex = getCodexUsage(); } catch { /* keep last */ } }
 
 // teamclaude proxy snapshot (null = down/not installed) + per-account usage
 // (from each account's own OAuth token, so it fills in without proxy traffic).
@@ -357,6 +394,8 @@ function render(fill = false) {
   out.push(`${C.cyan}│${C.reset}  ${summary}${' '.repeat(Math.max(0, W - 4 - vlen(summary)))}${C.cyan}│${C.reset}`);
   const usage = fleetUsageLine() || usageLine(_limits);
   out.push(`${C.cyan}│${C.reset}  ${usage}${' '.repeat(Math.max(0, W - 4 - vlen(usage)))}${C.cyan}│${C.reset}`);
+  const codex = codexLine();
+  if (codex) out.push(`${C.cyan}│${C.reset}  ${codex}${' '.repeat(Math.max(0, W - 4 - vlen(codex)))}${C.cyan}│${C.reset}`);
   for (const line of proxyLines()) {
     out.push(`${C.cyan}│${C.reset}  ${line}${' '.repeat(Math.max(0, W - 4 - vlen(line)))}${C.cyan}│${C.reset}`);
   }
@@ -437,6 +476,7 @@ function matchRows(prefix) {
 
 async function cmdLs() {
   try { gcStaleDirs(); } catch { /* never let housekeeping break a one-shot ls */ }
+  refreshCodex();                                        // local file read, no network
   await Promise.all([refreshLimits(), refreshProxy()]);  // ls only reports; it never starts the server
   process.stdout.write(render() + '\n');
 }
@@ -454,10 +494,11 @@ function cmdWatch() {
   // only *observe* it, so a manual `teamclaude stop` isn't fought.
   ensureProxyServer().then((r) => { _proxy = r.status || null; draw(); });
   refreshProxy().then(draw);                    // seed quota bars + routing tail before the 5s tick
+  refreshCodex();                               // codex snapshot is a sync file read — seed it inline
   draw();
   const t = setInterval(draw, 1000);
   const tu = setInterval(refreshLimits, 60000); // refresh account limits every 60s
-  const tp = setInterval(refreshProxy, 5000);   // proxy quota bars every 5s
+  const tp = setInterval(() => { refreshCodex(); refreshProxy(); }, 5000); // proxy bars + codex snapshot every 5s
   const tg = setInterval(() => { try { gcStaleDirs(); } catch { /* best-effort */ } }, 6 * 3600 * 1000); // sweep stale dirs every 6h
   const quit = () => {
     clearInterval(t); clearInterval(tu); clearInterval(tp); clearInterval(tg);
@@ -501,7 +542,7 @@ function cmdWatch() {
     if (key.ctrl && key.name === 'c') return quit();
     const accts = proxyAccounts();
     const live = (_proxy?.accounts || []).find((x) => x.name === accts[_sel]?.name);
-    const intent = accountKeyIntent(key.name, { count: accts.length, sel: _sel, enabled: live?.enabled });
+    const intent = accountKeyIntent(keyNameOf(str, key), { count: accts.length, sel: _sel, enabled: live?.enabled });
     switch (intent.type) {
       case 'quit': return quit();
       case 'move': _sel = intent.sel; draw(); return;
@@ -516,6 +557,17 @@ function cmdWatch() {
       default: return;
     }
   });
+}
+
+const JAMO2SET = {
+  'ㅏ': 'k', 'ㅓ': 'j', 'ㄴ': 's', 'ㄷ': 'e', 'ㅁ': 'a',
+  'ㄱ': 'r', 'ㅂ': 'q', 'ㄸ': 'e', 'ㄲ': 'r', 'ㅃ': 'q',
+};
+
+// Korean IME mode delivers letter keys as jamo with no key.name; arrows and
+// Enter are unaffected, so only the dashboard's letter bindings otherwise die.
+export function keyNameOf(str, key) {
+  return key?.name || JAMO2SET[str];
 }
 
 /**
@@ -731,7 +783,7 @@ async function cmdPick() {
     };
     const onKey = async (str, key) => {
       if (!key) return;
-      const n = key.name;
+      const n = keyNameOf(str, key);
       if ((key.ctrl && n === 'c') || n === 'escape' || n === 'q') {
         cleanup();
         process.stdout.write(`${C.dim}취소됨 — 변경 없음.${C.reset}\n`);
