@@ -92,6 +92,7 @@ test('all accounts exhausted → bounded retries, returns 429', async () => {
     });
     await res.text();
     assert.equal(res.status, 429);                                  // returns 429, not hanging
+    assert.equal(res.headers.get('x-teamclaude-429-reason'), 'quota_exhausted'); // both throttled → quota, not concurrency
     assert.ok(upstreamHits >= 1 && upstreamHits <= 4,               // each account tried at most once
       `expected bounded retries, got ${upstreamHits}`);
     assert.ok(am.accounts.every(a => a.status === 'throttled'));    // both throttled until reset
@@ -173,6 +174,7 @@ test('request-global 429 tries each account once then passes through, no poisoni
     });
     await res.text();
     assert.equal(res.status, 429);                                  // passed through after trying all
+    assert.equal(res.headers.get('x-teamclaude-429-reason'), 'upstream_rate_limited'); // global upstream limit, not fleet quota/slots
     assert.equal(upstreamHits, 3, `expected one try per account, got ${upstreamHits}`);
     assert.ok(am.accounts.every(a => a.status === 'active'),        // no account poisoned/throttled
       `expected all accounts active, got ${am.accounts.map(a => a.status).join(',')}`);
@@ -402,6 +404,79 @@ test('mixed exhausted + healthy-capped fleet → retry-after stays short, not th
     assert.equal(res.status, 429);
     const ra = parseInt(res.headers.get('retry-after'), 10);
     assert.equal(ra, 60, `healthy-capped B should cap the wait at 60s, got ${ra}s`);
+  } finally {
+    proxy.close();
+  }
+});
+
+// The all-blocked 429 must tell the client WHICH of the two blockers it hit.
+// A quota-healthy fleet that is merely concurrency-saturated (every slot at cap,
+// the overflow queue timed out) must NOT be reported as "exhausted" — that sends
+// the operator chasing a quota problem that doesn't exist when the real lever is
+// maxConcurrentPerAccount / overflowQueueTimeoutMs.
+test('concurrency-saturated fleet → 429 reason=concurrency_saturated, body never says "exhausted"', async () => {
+  const am = new AccountManager([
+    { name: 'a', type: 'oauth', accessToken: 'tok-a', refreshToken: 'r', expiresAt: Date.now() + 3600_000 },
+  ], 0.98, 5 * 60 * 1000, 1); // maxConcurrentPerAccount = 1
+  am.accounts[0].quota.unified5h = 0.10;               // quota well under threshold — healthy
+  am.accounts[0].quota.unified5hReset = Date.now() + 3600_000;
+  const proxy = createProxyServer(am, {
+    proxy: { apiKey: 'k' },
+    upstream: 'http://127.0.0.1:0',
+    activeWarmup: false,
+    overflowQueueTimeoutMs: 50, // queue times the capped request out fast
+  });
+  const proxyPort = await listen(proxy);
+  am.accounts[0].inflight = 1; // its only slot is held by an in-flight request
+
+  try {
+    const res = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'x', messages: [] }),
+    });
+    const body = await res.json();
+    assert.equal(res.status, 429);
+    assert.equal(res.headers.get('x-teamclaude-429-reason'), 'concurrency_saturated');
+    assert.ok(!/exhausted/i.test(body.error.message),
+      `saturated fleet must not report "exhausted": ${body.error.message}`);
+    // Pin BOTH actionable knobs — an alternation (/concurrency|maxConcurrentPerAccount/)
+    // would pass a regression that dropped the names but kept the word "concurrency".
+    assert.match(body.error.message, /maxConcurrentPerAccount/);
+    assert.match(body.error.message, /overflowQueueTimeoutMs/);
+  } finally {
+    proxy.close();
+  }
+});
+
+// The inverse: a genuinely over-quota fleet (no healthy account at all) keeps the
+// truthful "exhausted" wording and reason=quota_exhausted.
+test('genuinely exhausted fleet → 429 reason=quota_exhausted, body says "exhausted"', async () => {
+  const am = new AccountManager([
+    { name: 'a', type: 'oauth', accessToken: 'tok-a', refreshToken: 'r', expiresAt: Date.now() + 3600_000 },
+    { name: 'b', type: 'oauth', accessToken: 'tok-b', refreshToken: 'r', expiresAt: Date.now() + 3600_000 },
+  ], 0.98);
+  const resetMs = Date.now() + 3600_000;
+  for (const acct of am.accounts) {            // both over the 5h threshold → no healthy account
+    acct.quota.unified5h = 0.995;
+    acct.quota.unified5hReset = resetMs;
+  }
+  const proxy = startProxy(am, 0);
+  const proxyPort = await listen(proxy);
+
+  try {
+    const res = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'x', messages: [] }),
+    });
+    const body = await res.json();
+    assert.equal(res.status, 429);
+    assert.equal(res.headers.get('x-teamclaude-429-reason'), 'quota_exhausted');
+    assert.match(body.error.message, /exhausted/);
+    // Non-inversion: the exhausted branch must not borrow the concurrency wording.
+    assert.ok(!/concurrency|maxConcurrentPerAccount/i.test(body.error.message),
+      `exhausted fleet must not use concurrency wording: ${body.error.message}`);
   } finally {
     proxy.close();
   }

@@ -23,6 +23,16 @@ Sits transparently between Claude Code and the Anthropic API, managing multiple 
 - **Request logging** — optional full request/response logging for debugging
 - **Zero dependencies** — uses only Node.js built-in modules
 
+## Contributors
+
+Thanks to everyone who has sent a pull request — every feature below shipped from one.
+
+| Contributor | Contribution |
+|---|---|
+| [@soulduse](https://github.com/soulduse) | **403 failover** ([#5](https://github.com/jung-wan-kim/teamclaude/pull/5)) — parks an unentitled account instead of letting one lapsed subscription serve the whole fleet with 403s.<br>**Subscription monitoring** ([#4](https://github.com/jung-wan-kim/teamclaude/pull/4)) — per-account status, tier badge and renewal countdown on the dashboard, so a dying subscription is caught by an alert rather than by failing requests. |
+| [@Baek-Seunghyun](https://github.com/Baek-Seunghyun) | **Pooled FLEET row** ([#2](https://github.com/jung-wan-kim/teamclaude/pull/2)) — one summary row above the account list answering "how much runway is left across everything, and when does more arrive", with disabled and parked accounts deliberately excluded so the number stays honest. |
+| [@treylom](https://github.com/treylom) | **Connector context-bloat troubleshooting** ([#3](https://github.com/jung-wan-kim/teamclaude/pull/3)) — documents why session-start context can jump after adopting TeamClaude, and the client-side settings that bring it back down. |
+
 ## Architecture at a glance
 
 Claude Code talks to the proxy instead of Anthropic; the proxy owns the account pool and every quota decision. The fleet dashboard is a second client of the same server — it reads status/activity and mutates accounts over HTTP, so a change from the dashboard, the TUI, or the CLI all land in the same place.
@@ -312,6 +322,7 @@ TEAMCLAUDE_CONFIG=./my-config.json teamclaude server
 | `activeWarmup` | Probe unmeasured accounts after a restart to populate quota (optional, default `true`) |
 | `warmupIntervalMs` | How often (ms) the active warm-up re-probes accounts whose quota window reset (optional, default `300000` = 5 min; `0` = startup-only) |
 | `tokenRefreshIntervalMs` | How often (ms) the token keep-alive sweep runs (optional, default `300000` = 5 min; `0` = disable). Each sweep sequentially refreshes OAuth tokens that are expiring/expired — including parked (`error`) and disabled accounts, so their refresh-token chains stay alive — and a refresh-caused `error` self-heals back into rotation on success (an upstream-auth `error` stays parked until re-import/login) |
+| `profileRefreshIntervalMs` | How often (ms) the subscription-profile sweep runs (optional, default `21600000` = 6 h; `0` = disable). Each sweep fetches every OAuth account's profile — subscription status, rate-limit tier, billing anniversary — so the TUI shows a tier badge (`Max 20x`/`Max 5x`/`Pro`) and a `↻M/D` renewal estimate per account, and a subscription turning unhealthy (`past_due`, `canceled`, …) raises an activity-log alert and a persistent red status in the account row. The renewal date is an **estimate** (next monthly anniversary of the subscription's creation date, clamped for short months) — the API exposes no authoritative period end |
 | `accounts[].enabled` | Set `false` to exclude the account from rotation (optional, default `true`) |
 | `accounts[].priority` | Explicit selection rank (lower = preferred first; optional — unset means automatic use-or-lose ordering) |
 
@@ -383,6 +394,24 @@ flowchart TD
 8. If all accounts are exhausted, returns 429 with a `retry-after` computed from the soonest account reset — the real unified 5h/7d (or standard) reset of whichever over-threshold window is actually blocking each account, so clients back off until quota genuinely frees instead of retrying against a fixed 60s fallback. A merely concurrency-capped (but quota-healthy) fleet still gets the short fallback, since a freed slot is seconds away
 9. **Quota survives restarts**: the server snapshots per-account quota/throttle state — plus the committed warm-up probe template — to `<config>.quota.json` (every minute and on exit) and restores both at startup, so a restart doesn't blank the dashboard, blind the use-or-lose ordering, or leave warm-up probes and forced re-measure (TUI **R**) without a known-accepted request shape until traffic flows again. A restored template is provisional: the first freshly accepted request shape replaces it (the snapshot's model may have been retired since). Expired windows are swept lazily and re-measured from live traffic
 10. Client token refresh requests (`/v1/oauth/token`) are relayed to upstream untouched — the proxy and client manage their own token lifecycles independently
+
+## Troubleshooting
+
+### Session-start context bloat after adopting TeamClaude (claude.ai connectors)
+
+If your Claude Code sessions suddenly begin with hundreds of thousands of tokens already consumed right after setting up TeamClaude, the proxy itself is not eating your context — the claude.ai account (re)login you did during setup most likely is.
+
+- **Mechanism**: `teamclaude login` (and account switching) signs you into claude.ai accounts. Claude Code then syncs that account's claude.ai **connectors** (Slack, Gmail, Figma, Notion, Google Drive/Calendar, …) into every CLI session as remote MCP servers. Their tool schemas alone can add 100–200k tokens at session start — quietly offsetting the very quota you set up TeamClaude to save.
+- **Observed** (2026-07, Claude Code v2.1.220, 4-account rotation): session-start context jumped from ~155k to ~400k tokens on the same day TeamClaude was adopted, with zero local MCP config changes; `claude mcp list` showed nine `claude.ai *` servers that were never registered locally.
+- **Fixes** (all client-side; none of these touch your claude.ai web/app connectors):
+  - Block specific connectors globally in `~/.claude/settings.json`:
+
+    ```json
+    { "deniedMcpServers": [{ "serverName": "claude.ai Figma" }, { "serverName": "claude.ai Google Drive" }] }
+    ```
+  - Or disable account-connector sync entirely: `"disableClaudeAiConnectors": true` (or env `ENABLE_CLAUDEAI_MCP_SERVERS=false`).
+  - Defer the remaining tool schemas so they load on demand: env `ENABLE_TOOL_SEARCH=true` — a fresh interactive session then reports `MCP tools … 0 tokens (loaded on-demand)` in `/context`.
+- **Verify**: run `/context` in a fresh session before/after. In our case the combination above brought session start from ~400k down to ~140k tokens.
 
 ## License
 

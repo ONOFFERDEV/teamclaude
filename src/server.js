@@ -4,6 +4,13 @@ import { join } from 'node:path';
 import { isTokenExpiringSoon, normalizeExpiresAt } from './oauth.js';
 import { atomicConfigUpdate } from './config.js';
 
+// irreversible-mutation-ok: this is a transparent proxy for LLM inference, not an
+// order/payment/transfer domain. Its only "retries" are account FAILOVER on a
+// 429/5xx/403 — responses where the request was REFUSED and never served, so
+// re-dispatching to another account is not a duplicate-delivery risk. A transient
+// mid-flight network error is deliberately NOT retried internally (res.destroy()
+// hands retry to the client), which is exactly the uncertain-outcome discipline.
+
 
 const HOP_BY_HOP_HEADERS = new Set([
   'host', 'connection', 'keep-alive', 'transfer-encoding',
@@ -194,6 +201,10 @@ export function createProxyServer(accountManager, config, hooks = {}) {
     if (!force && !accountManager.warmupCandidates().includes(account)) return;
     account._warming = true;
     const probe = probeSignal();
+    // Stamped BEFORE the request goes out so the 2xx below can be compared
+    // against anything that happened while it was in flight (see the marker
+    // clear) — evidence is only newer than what predates its own start.
+    const probeStartedAt = Date.now();
     try {
       const headers = { 'content-type': 'application/json', 'anthropic-version': probeTemplate.version };
       if (probeTemplate.beta) headers['anthropic-beta'] = probeTemplate.beta;
@@ -208,6 +219,37 @@ export function createProxyServer(accountManager, config, hooks = {}) {
         if (k.startsWith('anthropic-ratelimit-')) rl[k] = v;
       }
       await res.body?.cancel();
+      // A 2xx here is exactly the proof the 403 marker retires on — upstream
+      // just served this account. Clear it, and the strike run, the same way the
+      // client response path does at its pass-through point; the two must not
+      // diverge. Without this a forced re-measure (`refreshQuotaAll`, the TUI's
+      // R) leaves the account measured but still demoted out of selection,
+      // warm-up and affinity, and one unrelated 403 away from a park. Kept
+      // outside the quota-folding block below so a header-less 2xx still counts
+      // as proof. (Only 2xx: a 429/5xx says nothing about entitlement.)
+      // Deliberately asymmetric, because a probe is weaker evidence than real
+      // traffic: it replays ONE cached template, so a 2xx only proves the
+      // account serves *that* model/feature shape. It therefore retires the
+      // routing marker — cheap and self-correcting, since routing back and
+      // getting refused again just re-marks it — but does NOT reset the strike
+      // run. Resetting that would let a probe on an entitled shape erase a real
+      // run of refusals on a shape the plan doesn't cover, so the account could
+      // never reach a park and would oscillate: 403 → mark → probe → clear →
+      // 403, indefinitely. The park is one-way and operator-visible, so it stays
+      // driven by client traffic (cleared at the pass-through point below).
+      // The `< probeStartedAt` test is the ordering guard: a client request can
+      // 403 and stamp the marker WHILE this probe is in flight, and that marker
+      // describes a refusal newer than anything this response can attest to.
+      // Clearing it would drop the guard on a genuinely refusing account and —
+      // at reevalIntervalMs <= 0, where nothing else re-picks — leave the fleet
+      // pinned to it. So only a marker that predates this probe's own start is
+      // retired by it. `Date.now()` is millisecond-granular, so a stamp landing
+      // in the probe's own start millisecond is ambiguous; `<` resolves that the
+      // safe way — keep the marker, and let real traffic retire it.
+      if (res.ok && accountManager.accounts[account.index] === account
+          && account._403KeptActiveAt && !(account._403LastAt >= probeStartedAt)) {
+        delete account._403KeptActiveAt;
+      }
       // Learn ONLY from a response upstream accepted (2xx) or an *account-level*
       // quota 429 — one whose `unified-status` is `rejected` (the account is
       // genuinely over its limit). A non-exhaustion 429 (request-rate / global /
@@ -470,7 +512,8 @@ export function createProxyServer(accountManager, config, hooks = {}) {
       // could flood, including via /v1/oauth/token). Bound: totalCapacity × maxBodyBytes.
       if (inFlightProxied >= accountManager.totalCapacity()) {
         req.resume(); // drain & discard the body so the socket isn't leaked
-        res.writeHead(429, { 'Content-Type': 'application/json', 'retry-after': '5' });
+        // The proxy's own admission cap — a concurrency/capacity limit, not quota.
+        res.writeHead(429, { 'Content-Type': 'application/json', 'retry-after': '5', 'x-teamclaude-429-reason': 'concurrency_saturated' });
         res.end(JSON.stringify({
           type: 'error',
           error: { type: 'rate_limit_error', message: 'Proxy at capacity; retry shortly.' },
@@ -866,15 +909,32 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
     ctx.status = 429;
     const status = accountManager.getStatus();
     const retryAfter = computeRetryAfter(status.accounts, accountManager.switchThreshold);
+    // acquireAccount() returns null for two very different reasons, and reporting
+    // both as "exhausted" sends the operator chasing a quota problem that doesn't
+    // exist. Distinguish them over the SAME candidate set the acquire just used
+    // (excludeForSelect — null on a first attempt, the tried429∪tried5xx set on a
+    // failover give-up), so the diagnosis matches what this request could actually
+    // route to: anyUsable/anyCapped is true iff a quota-healthy candidate exists (a
+    // free slot right now, or merely slot-capped) — the blocker is CONCURRENCY
+    // (every healthy account busy + the overflow queue full/timed-out), not the
+    // quota exhaustion the word implies. Both false → no healthy candidate at all →
+    // genuine over-quota / throttled. Best-effort: the fleet can shift between the
+    // acquire give-up and here, and the predicates only advance lazy fleet state
+    // idempotently — a misread changes the wording, never THIS request's routing or
+    // the retry-after (already computed above).
+    const saturated = accountManager.anyUsable(excludeForSelect) || accountManager.anyCapped(excludeForSelect);
     res.writeHead(429, {
       'Content-Type': 'application/json',
       'retry-after': String(retryAfter),
+      'x-teamclaude-429-reason': saturated ? 'concurrency_saturated' : 'quota_exhausted',
     });
     res.end(JSON.stringify({
       type: 'error',
       error: {
         type: 'rate_limit_error',
-        message: `All ${accts.length} accounts exhausted. Retry in ${retryAfter}s.`,
+        message: saturated
+          ? `All ${accts.length} accounts are at their concurrency slot limit — quota is available, but every account is busy and no slot freed in time. Raise maxConcurrentPerAccount or overflowQueueTimeoutMs, or lower concurrent load. Retry in ${retryAfter}s.`
+          : `All ${accts.length} accounts exhausted (over quota / rate-limited). Retry in ${retryAfter}s.`,
       },
     }));
     return;
@@ -966,6 +1026,14 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
     }
   }
 
+  // Stamped before this request leaves, so its response can be ordered against
+  // any 403 that lands on the same account while it is in flight — a response
+  // attests only to what predates its own dispatch. See the pass-through clear.
+  const sentAt = Date.now();
+  // Which credentials this request actually goes out with. A response landing
+  // after a re-login says nothing about the credentials the account holds now.
+  const sentCredGen = account._credGen || 0;
+
   try {
     const upstreamRes = await fetch(upstreamUrl, {
       method,
@@ -996,7 +1064,167 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
     if (Object.keys(rateLimitHeaders).some(k => k.startsWith('anthropic-ratelimit-unified-7d_'))) {
       ctx.sawModelWeekly = true;
     }
+    // Deliberately NOT gated on `sentCredGen`, unlike the 403 state below.
+    // Quota is a property of the ACCOUNT, not of the bearer token: a refresh or
+    // a re-login to the same identity does not reset the 5h/7d windows, so
+    // headers from a request that went out moments earlier still describe this
+    // account correctly — every quota reading is a moment old by construction.
+    // Discarding them on a generation change would throw away valid data and
+    // blind the fleet right after a re-login. The consequences also differ in
+    // kind: a throttle here is time-bounded and self-expiring, whereas a 403
+    // park is one-way and operator-visible, which is what earns that path the
+    // stricter evidence rule (see the strike accounting in the 403 branch).
     accountManager.updateQuota(account, rateLimitHeaders);
+
+    // 403 = the account is authenticated but not ENTITLED to serve this request
+    // (e.g. `oauth_not_allowed_for_organization` after a subscription lapses or
+    // an org disables Claude Code access). Unlike a 401 this is not a token
+    // problem, so refreshing cannot fix it — the same credential will be
+    // rejected identically next time. Park the account and fail over, exactly
+    // as the 401 path does once its refresh has been ruled out.
+    //
+    // Without this the 403 fell through to the pass-through response below,
+    // which returns it to the client AND leaves the account 'active': the very
+    // next request selects the same account (it is neither throttled nor
+    // errored) and fails again, so ONE lapsed account in the fleet can serve
+    // every request with a 403 while healthy accounts sit idle.
+    if (upstreamRes.status === 403) {
+      await upstreamRes.body?.cancel();
+
+      // Parking is PERSISTENT (recovery is re-login or restart), and a 403 does
+      // not always mean "this account lapsed": an edge/WAF block, an org-policy
+      // blip, or a per-request entitlement refusal all surface as 403 too. If
+      // this is the LAST account the fleet can still use, parking it converts a
+      // transient refusal into a dead proxy that no rotation can recover from —
+      // the same fleet-wide outage this branch exists to prevent, just reached
+      // from the other side. So park only while somewhere else is left to go;
+      // otherwise leave the account active and let the failure stay per-request
+      // and self-healing. Deliberately NOT keyed on the upstream error code:
+      // which codes mean "lapsed" is an upstream detail we cannot pin down from
+      // here, and guessing wrong would silently disable the parking entirely.
+      const elsewhere = new Set([account]);
+      const canPark = accountManager.anyUsable(elsewhere) || accountManager.anyCapped(elsewhere);
+
+      // Escalating backoff before anything permanent. A single 403 is weak
+      // evidence: an edge/WAF block, an org-policy blip, or a refusal scoped to
+      // THIS request (a model or feature the plan doesn't cover) all look
+      // identical from here — and every account in the fleet leaves through the
+      // same egress IP, so an IP-level block would otherwise park them one by
+      // one. A cooldown costs one probe per window and heals itself; permanent
+      // parking costs a human re-login. Only a run of consecutive 403s is
+      // evidence of a genuine entitlement loss, and that is what parks.
+      const F403_PARK_AFTER = 5;   // consecutive 403s before parking for good
+      const F403_BASE_S = 60;      // first cooldown
+      const F403_MAX_S = 300;      // matches the 429 throttle ceiling
+      // A strike counts a refusal ROUND, and only for the credentials this
+      // request actually used:
+      //  - Concurrent echo. N requests dispatched together can all come back 403
+      //    from one transient upstream blip. That is one incident, not a run —
+      //    counting each would park an account on a single burst the moment the
+      //    fleet allowed F403_PARK_AFTER requests in flight on it. A response
+      //    dispatched at or before the last recorded refusal is an echo of that
+      //    same round (same predicate the clear guards use).
+      //  - Stale credentials. A request sent before a re-login can land after it.
+      //    updateAccountTokens wipes the run precisely because it describes the
+      //    OLD credentials, so letting a late response re-create it would park a
+      //    freshly re-authenticated account. Such a response mutates nothing.
+      const sameCreds = (account._credGen || 0) === sentCredGen;
+      const newRound = !(account._403LastAt >= sentAt);
+      if (sameCreds && newRound) {
+        account._403Strikes = (account._403Strikes || 0) + 1;
+        // When the refusal happened, so a concurrent request or probe that left
+        // BEFORE it cannot retire the state it is about to set (see the
+        // pass-through clear and warmupAccount).
+        account._403LastAt = Date.now();
+      }
+      const strikes = account._403Strikes || 0;
+
+      let steppedAside = false;    // did this account actually leave rotation?
+      if (!sameCreds) {
+        console.log(`[TeamClaude] 403 on "${account.name}" — response predates a re-login, account state untouched`);
+      } else if (!canPark) {
+        // Staying active keeps this account the sticky primary, and selection
+        // has no way back off a *usable* current account: the "current
+        // unavailable" branch can't fire (we deliberately left it available),
+        // and the periodic re-pick is disabled entirely at reevalIntervalMs <= 0.
+        // Without a marker the fleet would stay pinned here forever, sending
+        // every request to an account upstream is refusing — even after a peer
+        // recovers. Mark it so getActiveAccount hands over the moment anyone
+        // else is usable; the safety valve (never leave the fleet empty) is
+        // preserved because the handover only fires when a peer actually exists.
+        account._403KeptActiveAt = Date.now();
+        console.log(`[TeamClaude] 403 on "${account.name}" — last usable account, keeping it active`);
+      } else if (strikes >= F403_PARK_AFTER) {
+        account.status = 'error';
+        // Upstream rejected the ACCOUNT, not its token — the keep-alive sweep
+        // must not revive it just because the token endpoint still rotates.
+        // Only new credentials or a restart bring it back (same rule the 401
+        // path applies to a rejection that survived a refresh).
+        account._errorFromRefresh = false;
+        steppedAside = true;
+        console.log(`[TeamClaude] 403 on "${account.name}" ×${strikes} — not entitled, parking (re-login to restore)`);
+      } else {
+        const cool = Math.min(F403_MAX_S, F403_BASE_S * 2 ** (strikes - 1));
+        // Never SHORTEN an existing throttle. A concurrent request on this same
+        // account may already have taken a quota 429 with a much longer
+        // retry-after; overwriting that deadline with our 60s would put the
+        // account back in rotation while upstream is still refusing it on quota
+        // — a 429 storm — and would also mislabel a quota throttle as
+        // 403-derived, so re-login would wrongly lift it.
+        const coolUntil = Date.now() + cool * 1000;
+        if (!(account.rateLimitedUntil > coolUntil)) {
+          accountManager.markRateLimited(account, cool);
+          // Remember that THIS cooldown came from a 403, so re-login can lift it
+          // without also releasing a genuine quota throttle set by the 429 path.
+          account._403CooldownUntil = account.rateLimitedUntil;
+        }
+        steppedAside = true;
+        console.log(`[TeamClaude] 403 on "${account.name}" ×${strikes} — cooling down ${cool}s (auto-recovers)`);
+      }
+      if (logDir) {
+        logSections.push(`=== RESPONSE 403 — strike ${strikes}, account ${steppedAside ? (account.status === 'error' ? 'parked' : 'cooled down') : 'kept active (last usable)'} ===\n${formatHeaders(upstreamRes.headers)}`);
+        writeRequestLog(logDir, reqId, logSections);
+      }
+      if (res.destroyed) return;
+      // Only retry once this account is actually out of the way. When it was
+      // kept active (last usable), selection would hand the very same account
+      // back, so a retry buys nothing and costs a second upstream 403 — a
+      // duplicate delivery of a possibly non-idempotent body, and double load
+      // on an upstream that is already refusing.
+      // Two different questions, deliberately not the same test:
+      //   canPark  — "is the fleet still non-empty without this account?"     → a
+      //              capped-but-healthy account counts, since its slot frees up.
+      //   retry    — "can the next attempt actually ACQUIRE an account now?"  → a
+      //              capped one does not count. If the overflow queue can't admit
+      //              (timeout disabled or already elapsed) the recursion ends in a
+      //              synthetic 429, which would replace the real 403 we are
+      //              holding with a less truthful answer. Better to hand the
+      //              client the refusal we actually have.
+      // Ask about the SAME candidate set the recursion will actually select
+      // from: it excludes `ctx.tried429 ∪ ctx.tried5xx`. An unqualified
+      // anyUsable() also counts accounts this request already burned — a prior
+      // non-exhaustion 429 leaves its account `active` (excluded per-request
+      // only, never throttled), so the gate would pass, acquisition would find
+      // nothing, and the `!account` branch would answer 429 — precisely the
+      // truthful-403 → synthetic-429 swap this block exists to prevent.
+      // `account` itself is already unavailable here (it stepped aside); listing
+      // it is defence in depth for any future step-aside that leaves it usable.
+      const retryExclude = new Set([account, ...ctx.tried429, ...ctx.tried5xx]);
+      if (steppedAside && retryCount < maxRetries && accountManager.anyUsable(retryExclude)) {
+        releaseHeld(); // this account left rotation; fail over to another
+        return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir);
+      }
+      // Nowhere left to fail over to — surface the refusal rather than looping.
+      ctx.status = 403;
+      if (!res.headersSent) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          type: 'error',
+          error: { type: 'permission_error', message: 'All accounts were refused by upstream (not entitled).' },
+        }));
+      }
+      return;
+    }
 
     // 401 = auth failure (stale or revoked token). For OAuth, attempt one
     // forced token refresh and retry the same account (the token may be stale
@@ -1099,7 +1327,7 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
           ctx.status = 429;
           const ra = computeRetryAfter(accountManager.getStatus().accounts, accountManager.switchThreshold);
           if (!res.headersSent) {
-            res.writeHead(429, { 'Content-Type': 'application/json', 'retry-after': String(ra) });
+            res.writeHead(429, { 'Content-Type': 'application/json', 'retry-after': String(ra), 'x-teamclaude-429-reason': 'quota_exhausted' });
             res.end(JSON.stringify({
               type: 'error',
               error: { type: 'rate_limit_error', message: `All accounts throttled. Retry in ${ra}s.` },
@@ -1140,7 +1368,7 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
       }
       if (res.destroyed) return;
       if (!res.headersSent) {
-        res.writeHead(429, { 'Content-Type': 'application/json', 'retry-after': String(retryAfter) });
+        res.writeHead(429, { 'Content-Type': 'application/json', 'retry-after': String(retryAfter), 'x-teamclaude-429-reason': 'upstream_rate_limited' });
         res.end(JSON.stringify({
           type: 'error',
           error: { type: 'rate_limit_error', message: `Upstream rate limited (retry in ${retryAfter}s).` },
@@ -1225,6 +1453,23 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
     }
 
     ctx.status = upstreamRes.status;
+
+    // This account answered without a 403, so whatever refused it earlier was
+    // not a standing entitlement problem — clear the strike run that would
+    // otherwise creep toward a permanent park across unrelated incidents, and
+    // the "kept active only because it was last usable" marker with it.
+    //
+    // But only when the refusal predates THIS request's dispatch. Requests run
+    // concurrently on one account: a later request can 403 and stamp the state
+    // while an earlier one is still in flight, and that earlier response cannot
+    // attest to anything that happened after it left. Clearing then would erase
+    // a live refusal — at reevalIntervalMs <= 0 nothing else re-picks, so the
+    // fleet would stay pinned to an account upstream is refusing. Ambiguity
+    // inside the dispatch millisecond resolves the safe way (keep the state).
+    if (!(account._403LastAt >= sentAt)) {
+      if (account._403Strikes) account._403Strikes = 0;
+      if (account._403KeptActiveAt) delete account._403KeptActiveAt;
+    }
 
     // Build response headers (skip hop-by-hop and encoding headers)
     const responseHeaders = {};

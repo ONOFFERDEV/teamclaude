@@ -1,4 +1,4 @@
-import { refreshAccessToken, isTokenExpiringSoon } from './oauth.js';
+import { refreshAccessToken, isTokenExpiringSoon, fetchProfile, isSubscriptionHealthy } from './oauth.js';
 
 /** Coerce a per-account / global concurrency cap to a positive integer, else fallback. */
 function coerceMaxConcurrent(value, fallback) {
@@ -62,6 +62,11 @@ export class AccountManager {
       // config with no priorities behaves exactly as before.
       priority: Number.isFinite(acct.priority) ? Math.floor(acct.priority) : null,
       quota: emptyQuota(),
+      // Subscription profile (display/monitoring only — never feeds routing):
+      // { subscriptionStatus, subscriptionCreatedAt, rateLimitTier, orgType,
+      //   hasClaudeMax, hasClaudePro, fetchedAt }. Populated by the profile
+      // sweep (refreshProfiles) and restored from the quota snapshot.
+      profile: null,
       usage: {
         totalInputTokens: 0,
         totalOutputTokens: 0,
@@ -188,6 +193,33 @@ export class AccountManager {
       }
     }
 
+    // This account is current only because it was the LAST usable one when
+    // upstream refused it with a 403 — server.js keeps it active rather than
+    // leave the fleet with nothing to route to. None of the branches above can
+    // move off it: it is available by construction and measured, so with
+    // `reevalIntervalMs <= 0` it would stay pinned forever and every request
+    // would keep hitting an account upstream is refusing, long after a peer
+    // recovered. Re-pick: `_selectBest` sorts refused accounts last, so any
+    // healthy peer wins — and when this really is the only eligible account it
+    // comes back unchanged, so the safety valve still holds.
+    if (current._403KeptActiveAt) {
+      const best = this._selectBest();
+      if (best && best.index !== this.currentIndex) {
+        console.log(`[TeamClaude] Leaving "${current.name}" (403-refused, was last usable) → "${best.name}"`);
+        // Deliberately do NOT clear the marker here. Routing elsewhere is not
+        // evidence that upstream stopped refusing this account — only a non-403
+        // response from it, or new credentials, is. Clearing on handover left a
+        // window where the connection-affinity home still pointed at the account
+        // while the guard that rejects it had just been dropped, so the very
+        // next request snapped back and drew another 403. The marker retires on
+        // proof, not on avoidance; it costs nothing to keep, since a marked
+        // account is still fully eligible and simply sorts last.
+        this.currentIndex = best.index;
+        this.lastEvalAt = now;
+        return best;
+      }
+    }
+
     return current;
   }
 
@@ -281,7 +313,14 @@ export class AccountManager {
       // spreading to gather quota data / let tokens refresh on use). Once an
       // account returns rate-limit headers (every real Anthropic response does),
       // affinity engages normally.
+      // Also refuse to pin to an account upstream is actively refusing: the
+      // affinity branch returns BEFORE selection runs, so without this a
+      // keep-alive connection would keep drawing 403s from its home long after
+      // a peer recovered — cache locality is worthless on an account that
+      // cannot answer. Falling through costs nothing when it really is the only
+      // account: normal selection hands the same one back.
       if (a && this.accounts[a.index] === a && this._isMeasured(a) && this._isAvailable(a)
+          && !a._403KeptActiveAt
           && this._hasCapacity(a) && !(exclude && exclude.has(a))) {
         a.inflight++;
         return a;
@@ -306,10 +345,15 @@ export class AccountManager {
       // available. Overwriting it then would let one blip permanently evict the
       // connection from its cache-warm account. So keep an available home (even
       // capped/excluded right now); replace it only when it's genuinely gone
-      // (removed, unavailable, or exhausted — `_isAvailable` is false).
+      // (removed, unavailable, or exhausted — `_isAvailable` is false), or when
+      // upstream is refusing it: a marked account stays `active`, so without
+      // that clause the home survives, and the connection would snap back to it
+      // the moment the marker clears — trading one 403 for another. A refusal
+      // is not the transient blip this exemption is protecting.
       if (affOk) {
         const home = this._affinity.get(affinityKey);
-        const homeUsable = home && this.accounts[home.index] === home && this._isAvailable(home);
+        const homeUsable = home && this.accounts[home.index] === home
+          && this._isAvailable(home) && !home._403KeptActiveAt;
         if (!homeUsable) this._affinity.set(affinityKey, account);
       }
       return account;
@@ -448,6 +492,19 @@ export class AccountManager {
     if (eligible.length === 0) return exclude ? null : this._recoverSoonest();
 
     eligible.sort((a, b) => {
+      // An account upstream is actively refusing (403, still in rotation only
+      // because it was the last usable one — see `_403KeptActiveAt`) must lose
+      // to ANY healthy peer. This is a health signal, not a preference, so it
+      // outranks even an explicit priority: pinning is a choice among accounts
+      // that work. Putting it in the sort — rather than at one call site — is
+      // what makes it hold on every selection path (sticky re-pick, per-request
+      // failover `getActiveAccount(exclude)`, and the capped-set path in
+      // `_tryAcquire`), which a single branch in getActiveAccount did not.
+      // When the refusing account is the ONLY eligible one it still sorts first
+      // by default, so the safety valve (never empty the fleet) is preserved.
+      const ra = a._403KeptActiveAt ? 1 : 0;
+      const rb = b._403KeptActiveAt ? 1 : 0;
+      if (ra !== rb) return ra - rb;                                     // upstream-refused accounts last
       const pa = this._priority(a);
       const pb = this._priority(b);
       if (pa !== pb) return pa - pb;                                     // explicit priority first (lower = preferred)
@@ -458,12 +515,22 @@ export class AccountManager {
     // sharing one priority) are load-balanced round-robin instead of always
     // pinning to the lowest index, so a startup burst can't pile onto one account
     // before quotas are known.
+    // 🚨 The tie predicate must test the SAME key the sort ranked on, every
+    // component of it. Any dimension left out here is silently undone: accounts
+    // that the sort separated get folded back into one tie-set and the
+    // round-robin can hand back the very account the sort demoted. That is
+    // exactly what happened when `_403KeptActiveAt` was added to the sort but
+    // not here — with a marked `a`, a healthy `b` of equal quota/priority and
+    // `currentIndex === b`, `tied.find(index > currentIndex)` misses and
+    // `tied[0]` returned the refused `a`.
+    const f0 = eligible[0]._403KeptActiveAt ? 1 : 0;
     const p0 = this._priority(eligible[0]);
     const w0 = this._weeklyResetTime(eligible[0]);
     const r0 = this._sessionResetTime(eligible[0]);
     const u0 = this._sessionUtilization(eligible[0]);
     const tied = eligible
-      .filter(a => this._priority(a) === p0
+      .filter(a => (a._403KeptActiveAt ? 1 : 0) === f0
+        && this._priority(a) === p0
         && this._weeklyResetTime(a) === w0
         && this._sessionResetTime(a) === r0
         && this._sessionUtilization(a) === u0)
@@ -632,6 +699,14 @@ export class AccountManager {
   _isWarmupTarget(account) {
     return this._isAvailable(account)
       && !this._isMeasured(account)
+      // An account upstream is refusing (403) is not a useful warm-up target:
+      // a 403 carries no rate-limit headers, so it stays unmeasured and the
+      // warm-up round-robin — which runs BEFORE the `_403KeptActiveAt` handover
+      // in getActiveAccount — would keep routing to it, drawing duplicate 403s
+      // until maxWarmupTries runs out. Skipping it here lets selection fall
+      // through to the handover. When it is the only account nothing else
+      // becomes a target either, so the safety valve is unaffected.
+      && !account._403KeptActiveAt
       && (account._warmupTries || 0) < this.maxWarmupTries;
   }
 
@@ -974,6 +1049,16 @@ export class AccountManager {
         account.credential = newTokens.accessToken;
         account.refreshToken = newTokens.refreshToken;
         account.expiresAt = newTokens.expiresAt;
+        // Requests already in flight went out with the token we just replaced.
+        // A refresh is NOT a re-login — entitlement is a property of the account,
+        // so the strike run deliberately survives it (unlike updateAccountTokens,
+        // which wipes it). But a park is one-way and operator-visible, and a 403
+        // can be token-scoped (a token minted before an org policy change), so a
+        // verdict on a superseded token must not be the one that pushes the
+        // account over the park threshold. Bumping the generation makes such a
+        // late response mutate nothing; a genuine entitlement loss simply parks a
+        // round or two later, on evidence from the token the account now holds.
+        account._credGen = (account._credGen || 0) + 1;
         // A successful refresh heals ONLY a refresh-caused 'error' (a refresh
         // that failed while e.g. the network was down): the refresh succeeding
         // is exactly the thing that failed, so the account rejoins rotation
@@ -1065,6 +1150,73 @@ export class AccountManager {
   }
 
   /**
+   * Fold a fetched subscription profile into an account, detecting status
+   * transitions. Display/monitoring only — the profile never feeds routing.
+   *
+   * Alerting is transition-scoped: a change INTO an unhealthy status
+   * (past_due, canceled, unpaid, …) warns loudly — including on the FIRST
+   * fetch (prev unknown), since discovering a dead subscription is exactly
+   * what the sweep is for — while a recovery back to healthy logs once as
+   * info. Re-observing the same status is silent, so a broken subscription
+   * doesn't spam the activity log every sweep (the TUI shows it persistently
+   * instead).
+   */
+  updateProfile(accountOrIndex, profile) {
+    const account = this._resolve(accountOrIndex);
+    if (!account || !profile || profile.error) return;
+    const prev = account.profile?.subscriptionStatus ?? null;
+    account.profile = {
+      subscriptionStatus: profile.subscriptionStatus ?? null,
+      subscriptionCreatedAt: profile.subscriptionCreatedAt ?? null,
+      rateLimitTier: profile.rateLimitTier ?? null,
+      orgType: profile.orgType ?? null,
+      hasClaudeMax: profile.hasClaudeMax ?? null,
+      hasClaudePro: profile.hasClaudePro ?? null,
+      fetchedAt: Date.now(),
+    };
+    const next = account.profile.subscriptionStatus;
+    if (next === prev) return;
+    if (!isSubscriptionHealthy(next)) {
+      console.error(`[TeamClaude] ⚠ Subscription for "${account.name}": ${prev ?? 'unknown'} → ${next} — check billing before the account stops serving`);
+    } else if (prev != null && !isSubscriptionHealthy(prev)) {
+      console.log(`[TeamClaude] Subscription for "${account.name}" recovered: ${prev} → ${next}`);
+    }
+  }
+
+  /**
+   * Periodic subscription-profile sweep: fetch each OAuth account's profile
+   * (status / tier / billing anniversary) so the dashboard can show tier
+   * badges and renewal estimates, and a dying subscription (payment failure,
+   * cancellation) is detected without waiting for the account to start
+   * failing requests. Cheap — one profile GET per account, no model quota
+   * spent. Sequential like the token sweep (never burst N GETs), overlapping
+   * sweeps are skipped, and a failed fetch keeps the previous profile (stale
+   * data beats a blinking dashboard). Returns the number of accounts whose
+   * profile was updated. `fetchFn` is injectable for tests.
+   */
+  async refreshProfiles(fetchFn = fetchProfile) {
+    if (this._profileSweepInFlight) return 0;
+    this._profileSweepInFlight = true;
+    try {
+      const targets = this.accounts.filter(a => a.type === 'oauth' && a.credential);
+      let updated = 0;
+      for (const a of targets) {
+        try {
+          // Freshen the token first (coalesced, no-op when still valid) — a
+          // profile GET with an expired token would just 401.
+          await this.ensureTokenFresh(a);
+          if (a.status === 'error' || !a.credential) continue;
+          const p = await fetchFn(a.credential);
+          if (p && !p.error) { this.updateProfile(a, p); updated++; }
+        } catch { /* keep the previous profile — retried next sweep */ }
+      }
+      return updated;
+    } finally {
+      this._profileSweepInFlight = false;
+    }
+  }
+
+  /**
    * Set a callback to persist refreshed tokens to config.
    */
   onTokenRefresh(callback) {
@@ -1074,6 +1226,44 @@ export class AccountManager {
   /**
    * Update a specific account's OAuth tokens (e.g. after intercepting a token refresh).
    */
+  /**
+   * Bookkeeping every credential replacement owes, wherever it happens. Not all
+   * of them go through updateAccountTokens — the TUI writes a re-imported
+   * account's tokens straight onto the live object, and the config sync swaps a
+   * changed API key in place — and a site that skips this silently reintroduces
+   * the bug it exists to prevent, so it lives in one method rather than three
+   * copies.
+   *
+   * The 403 state describes the credentials that were just discarded: keeping
+   * the strike run would leave a freshly re-authenticated account one unrelated
+   * refusal from a permanent park, and keeping the marker would leave it demoted
+   * out of selection, warm-up and affinity. The generation bump covers requests
+   * already in flight — they went out with the old credentials, so a 403 of
+   * theirs landing after this point must not re-create what we just cleared
+   * (forwardRequest captures the generation at dispatch).
+   */
+  noteCredentialsReplaced(accountOrIndex) {
+    const account = this._resolve(accountOrIndex);
+    if (!account) return;
+    delete account._403Strikes;
+    delete account._403KeptActiveAt;
+    delete account._403LastAt;
+    account._credGen = (account._credGen || 0) + 1;
+    // The cooldown the 403 path imposed describes the discarded credentials too,
+    // so it lifts here — leaving it would keep a freshly re-authenticated
+    // account out of rotation for up to five minutes. Lift ONLY that one: a
+    // quota throttle from the 429 path describes upstream's rate limit, not
+    // these credentials, and clearing it would route traffic before retry-after
+    // and invite a 429 storm. (This lived inline in updateAccountTokens and was
+    // the half the other two call sites silently missed.)
+    if (account.status === 'throttled' && account.rateLimitedUntil
+        && account.rateLimitedUntil === account._403CooldownUntil) {
+      account.status = 'active';
+      account.rateLimitedUntil = null;
+    }
+    delete account._403CooldownUntil;
+  }
+
   updateAccountTokens(accountIndex, { accessToken, refreshToken, expiresAt }) {
     const account = this._resolve(accountIndex);
     if (!account || account.type !== 'oauth') return;
@@ -1085,6 +1275,11 @@ export class AccountManager {
     // cause (unlike the sweep's refresh-success, which only heals refresh-caused
     // errors) — the auth material actually changed.
     if (account.status === 'error') { account.status = 'active'; delete account._errorFromRefresh; }
+    // The 403 strike run describes the OLD credentials. Carrying it over would
+    // mean a freshly re-authenticated account sits one unrelated 403 away from
+    // being parked again — which defeats the point of re-login being the
+    // recovery path. Reset it, and clear any cooldown the run had imposed.
+    this.noteCredentialsReplaced(account);
     console.log(`[TeamClaude] Updated tokens for account "${account.name}"`);
     // Same liveness guard as ensureTokenFresh: never emit a stale index for a
     // removed account (here the path is synchronous, but keep the invariant uniform).
@@ -1112,6 +1307,7 @@ export class AccountManager {
       enabled: acctData.enabled !== false,
       priority: Number.isFinite(acctData.priority) ? Math.floor(acctData.priority) : null,
       quota: emptyQuota(),
+      profile: null,
       usage: { totalInputTokens: 0, totalOutputTokens: 0, totalRequests: 0, lastUsed: null },
       rateLimitedUntil: null,
       inflight: 0,
@@ -1221,6 +1417,12 @@ export class AccountManager {
    * when they rank equal (a tie).
    */
   _strictlyPrefer(a, b) {
+    // Same key, same order as `_selectBest`'s comparator — including the
+    // upstream-refusal demotion. If this drifts from that sort, `_reprioritize`
+    // keeps a refused current account seated even though `_selectBest` ranks a
+    // healthy peer first, and the handover waits for some later request.
+    const fa = a._403KeptActiveAt ? 1 : 0, fb = b._403KeptActiveAt ? 1 : 0;
+    if (fa !== fb) return fa < fb;
     const pa = this._priority(a), pb = this._priority(b);
     if (pa !== pb) return pa < pb;
     const wa = this._weeklyResetTime(a), wb = this._weeklyResetTime(b);
@@ -1247,6 +1449,10 @@ export class AccountManager {
       },
       rateLimitedUntil: a.rateLimitedUntil,
       usage: { ...a.usage },
+      // Subscription profile (credential-free) — restoring it means the tier
+      // badge / renewal estimate shows right after a restart instead of
+      // waiting for the first profile sweep to complete.
+      profile: a.profile ? { ...a.profile } : null,
     }));
   }
 
@@ -1289,6 +1495,10 @@ export class AccountManager {
         };
       }
       if (s.usage && typeof s.usage === 'object') a.usage = { ...a.usage, ...s.usage };
+      // Restore silently (no transition logging) — this is the SAME data from
+      // the previous run, not a fresh observation; the first live sweep after
+      // restart re-fetches and then transition detection applies as usual.
+      if (s.profile && typeof s.profile === 'object') a.profile = { ...s.profile };
       if (Number.isFinite(s.rateLimitedUntil) && s.rateLimitedUntil > Date.now()) {
         a.rateLimitedUntil = s.rateLimitedUntil;
         a.status = 'throttled';
@@ -1317,6 +1527,7 @@ export class AccountManager {
             Object.entries(a.quota.modelWeekly).map(([k, w]) => [k, { ...w }])),
         },
         usage: { ...a.usage },
+        profile: a.profile ? { ...a.profile } : null,
         inflight: a.inflight,
         maxConcurrent: a.maxConcurrent,
         rateLimitedUntil: a.rateLimitedUntil
