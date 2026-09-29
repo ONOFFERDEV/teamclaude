@@ -51,6 +51,7 @@ import { proxyFetch } from './upstream-fetch.js';
 import { upstreamFor } from './provider.js';
 import { startEventLoopMonitor } from './event-loop-monitor.js';
 import { recordServerState, stopRunningServer, describeStopFailure, waitForPortRelease } from './server-lifecycle.js';
+import { startSubscriptionWatch, DEFAULT_SUBSCRIPTION_REFRESH_SECONDS } from './subscription.js';
 import {
   ConfigOpError,
   DISTRIBUTE_MODES,
@@ -846,6 +847,10 @@ async function serverCommand() {
   // is already shared with the server created above.
   hooks.probeQuota = () => prober?.probeAll();
   prober.start();
+  // Subscription watch: each subscription's billing status and plan from its
+  // profile, now and every subscriptionRefreshSeconds (default 6h; 0 disables),
+  // for /teamclaude/status and a warning when one starts to lapse.
+  startSubscriptionWatch(accountManager, { seconds: config.subscriptionRefreshSeconds ?? DEFAULT_SUBSCRIPTION_REFRESH_SECONDS });
   // A money cap (accounts[].maxSpend) is judged against the month-to-date
   // figure only the probe refreshes — a response carries none — so with the
   // probe off it binds only after a manual `p` refresh. Said once at start,

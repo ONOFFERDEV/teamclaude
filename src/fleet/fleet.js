@@ -23,6 +23,7 @@ import {
   fetchProxyStatus, ensureProxyServer, teamclaudePort, getProxyAccountsUsage,
   fetchProxyActivity, listProxyAccounts, applyAccountAction,
 } from './lib.js';
+import { isSubscriptionHealthy, nextRenewalEstimate, daysUntil } from '../subscription.js';
 
 const C = {
   reset: '\x1b[0m', dim: '\x1b[2m', bold: '\x1b[1m',
@@ -373,11 +374,26 @@ function proxyLines() {
     // width — the box border stays put as the selection moves.
     const lead = cur ? `${C.cyan}❯${C.reset}` : ' ';
     const name = cur ? `${C.bold}${cell(nm, 12)}${C.reset}` : cell(nm, 12);
-    lines.push(`${lead} ${mark} ${name}  ${seg('5h', p5, r5)}  ${seg('wk', p7, r7)}  ${C.dim}opus${C.reset} ${bar(po, 9)}${pin}${state}`);
+    const sub = subscriptionBadge(p);
+    lines.push(`${lead} ${mark} ${name}  ${seg('5h', p5, r5)}  ${seg('wk', p7, r7)}  ${C.dim}opus${C.reset} ${bar(po, 9)}${sub ? ` ${sub}` : ''}${pin}${state}`);
   }
   const f = flashLine();
   if (f) lines.push(`  ${f}`);
   return lines;
+}
+
+// Plan badge + estimated renewal for one /teamclaude/status account: "20x ~D-12",
+// or the billing status in red once it is anything but healthy. The renewal is
+// an estimate (the profile carries only the subscription's creation date), hence
+// the "~". Empty for accounts with no subscription data (API keys, backends).
+export function subscriptionBadge(p, now = new Date()) {
+  if (!p) return '';
+  const w = p.tier?.weight;
+  const tier = w === 20 || w === 5 ? `${w}x` : w === 1 ? 'Pro' : '';
+  if (!isSubscriptionHealthy(p.subscriptionStatus)) return `${tier ? tier + ' ' : ''}${C.red}${p.subscriptionStatus}${C.reset}`;
+  const d = daysUntil(nextRenewalEstimate(p.subscriptionCreatedAt, now), now);
+  const renew = d == null ? '' : `${C.dim}~D-${d === 0 ? 'day' : d}${C.reset}`;
+  return [tier, renew].filter(Boolean).join(' ');
 }
 
 function render(fill = false) {

@@ -286,6 +286,10 @@ export function normalizeProfile(data) {
     seatTier: data.organization?.seat_tier,
     hasClaudeMax: data.account?.has_claude_max,
     hasClaudePro: data.account?.has_claude_pro,
+    // For the subscription watch (subscription.js). No period end is exposed;
+    // the creation instant's day of month is the billing anniversary.
+    subscriptionStatus: data.organization?.subscription_status,
+    subscriptionCreatedAt: data.organization?.subscription_created_at,
   };
 }
 

@@ -15,6 +15,7 @@ test('profile normalization retains the fields needed for quota weighting', () =
     organization: {
       uuid: 'org-1', name: 'Acme', organization_type: 'claude_team',
       rate_limit_tier: 'default_raven', seat_tier: 'team_standard',
+      subscription_status: 'active', subscription_created_at: '2024-07-05T08:04:31Z',
     },
   }), {
     accountUuid: 'account-1',
@@ -27,5 +28,7 @@ test('profile normalization retains the fields needed for quota weighting', () =
     seatTier: 'team_standard',
     hasClaudeMax: true,
     hasClaudePro: false,
+    subscriptionStatus: 'active',
+    subscriptionCreatedAt: '2024-07-05T08:04:31Z',
   });
 });

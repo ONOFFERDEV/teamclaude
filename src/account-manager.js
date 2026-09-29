@@ -4520,7 +4520,9 @@ export class AccountManager {
   applyProfileData(accountIndex, profile) {
     const account = this.accounts[accountIndex];
     if (!account || !profile || profile.error) return;
-    for (const field of ['organizationType', 'rateLimitTier', 'seatTier', 'hasClaudeMax', 'hasClaudePro']) {
+    // subscriptionStatus/subscriptionCreatedAt: the subscription watch
+    // (subscription.js) — display and alerting only, never routing.
+    for (const field of ['organizationType', 'rateLimitTier', 'seatTier', 'hasClaudeMax', 'hasClaudePro', 'subscriptionStatus', 'subscriptionCreatedAt']) {
       if (profile[field] != null) account[field] = profile[field];
     }
   }
@@ -4851,6 +4853,8 @@ export class AccountManager {
         seatTier: a.seatTier,
         hasClaudeMax: a.hasClaudeMax,
         hasClaudePro: a.hasClaudePro,
+        subscriptionStatus: a.subscriptionStatus,
+        subscriptionCreatedAt: a.subscriptionCreatedAt,
       };
       const adaptive = {
         burnRate: this.burnRateLearner.export(a.index),
@@ -4877,7 +4881,7 @@ export class AccountManager {
       for (const f of PERSISTED_QUOTA_FIELDS) {
         if (match.quota[f] != null) account.quota[f] = match.quota[f];
       }
-      for (const field of ['organizationType', 'rateLimitTier', 'seatTier', 'hasClaudeMax', 'hasClaudePro']) {
+      for (const field of ['organizationType', 'rateLimitTier', 'seatTier', 'hasClaudeMax', 'hasClaudePro', 'subscriptionStatus', 'subscriptionCreatedAt']) {
         if (match.profile?.[field] != null) account[field] = match.profile[field];
       }
       this.burnRateLearner.restore(account.index, match.adaptive?.burnRate);
@@ -4958,6 +4962,11 @@ export class AccountManager {
         // draws array order beside a server TUI drawing the arrangement.
         displayOrder: a.displayOrder ?? null,
         disabled: a.disabled || false,
+        // Plan and billing state for dashboards (the subscription watch):
+        // the same tier resolution /teamclaude/quota reports.
+        tier: quotaTier(a),
+        subscriptionStatus: a.subscriptionStatus ?? null,
+        subscriptionCreatedAt: a.subscriptionCreatedAt ?? null,
         maxUsage: a.maxUsage ?? null,
         maxSpend: a.maxSpend ?? null,
         // Raw per-account override (issue #409), same shapes as the fleet-wide
