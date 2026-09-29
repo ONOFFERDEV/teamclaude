@@ -171,7 +171,7 @@ function fleetUsageLine() {
   const proxyByName = new Map((_proxy?.accounts || []).map((a) => [a.name, a]));
   const accts = (_acctUsage.length ? _acctUsage
     : (_proxy?.accounts || []).map((a) => ({ name: a.name, usage: null })))
-    .filter((a) => proxyByName.get(a.name)?.enabled !== false);
+    .filter((a) => !proxyByName.get(a.name)?.disabled);
   if (!accts.length) return null;
   const agg = (uKey, qKey, rKey, qrKey) => {
     const vs = [], rs = [];
@@ -362,10 +362,10 @@ function proxyLines() {
     const r5 = a.usage?.fiveHourResetsAt ?? p?.quota?.unified5hReset ?? null;
     const r7 = a.usage?.weeklyResetsAt ?? p?.quota?.unified7dReset ?? null;
     const mark = active ? `${C.green}▶${C.reset}` : ' ';
-    // pinned-preference rank (config `priority`, 0 = most preferred). Shown so the
-    // user can see which account `fleet use` has pinned vs which are use-or-lose.
-    const pin = p && Number.isFinite(p.priority) ? ` ${C.mag}#${p.priority}${C.reset}` : '';
-    const state = p?.enabled === false ? ` ${C.dim}off${C.reset}`
+    // Rotation priority (lower = preferred; 0 is everyone's default, so only a
+    // real preference is shown). `fleet use` pins by moving an account first.
+    const pin = p?.priority ? ` ${C.mag}#${p.priority}${C.reset}` : '';
+    const state = p?.disabled ? ` ${C.dim}off${C.reset}`
       : p?.rateLimitedUntil ? ` ${C.red}⏸throttled${C.reset}`
       : a.expired ? ` ${C.yellow}tok?${C.reset}`
       : '';
@@ -542,15 +542,15 @@ function cmdWatch() {
     if (key.ctrl && key.name === 'c') return quit();
     const accts = proxyAccounts();
     const live = (_proxy?.accounts || []).find((x) => x.name === accts[_sel]?.name);
-    const intent = accountKeyIntent(keyNameOf(str, key), { count: accts.length, sel: _sel, enabled: live?.enabled });
+    const intent = accountKeyIntent(keyNameOf(str, key), { count: accts.length, sel: _sel, enabled: live ? !live.disabled : undefined });
     switch (intent.type) {
       case 'quit': return quit();
       case 'move': _sel = intent.sel; draw(); return;
       case 'refresh': refreshProxy().then(draw); refreshLimits().then(draw); return;
       case 'act': {
         const name = accts[_sel]?.name;
-        const label = intent.action === 'pin' ? `pinned ${name} (#0, others → auto)`
-          : intent.action === 'auto' ? 'cleared pins → auto rotation'
+        const label = intent.action === 'pin' ? `pinned ${name} (first in priority order)`
+          : intent.action === 'auto' ? 'priorities reset to 0 → auto rotation'
           : `${intent.action}d ${name}`;
         return void act(intent.action, label);
       }
@@ -635,8 +635,8 @@ async function cmdBg(task, cwd) {
 // from fleet. A running proxy applies the change in place over its control plane —
 // no restart, no downtime; a stopped one just gets its config edited (see
 // applyAccountAction() in lib.js). Default verb for `fleet use <acct>` is PIN
-// (priority 0, others → auto): least destructive, keeps the rest as use-or-lose
-// fallback. `auto` clears all pins.
+// (move it first in the priority order): least destructive, keeps the rest as
+// fallback. `auto` resets every priority to the default 0.
 function reportApply(r, what) {
   if (!r.ok) { console.error(`✗ ${what} — ${r.error || 'failed'}`); process.exit(1); }
   console.log(`✓ ${what}`);
@@ -670,7 +670,7 @@ async function cmdAccount(sub, arg) {
     await refreshProxy();
     const active = _proxy?.currentAccount;
     console.log(`teamclaude accounts (proxy :${teamclaudePort()}${_proxy ? '' : ' — down'}):`);
-    const sorted = accounts.slice().sort((x, y) => (x.priority ?? 99) - (y.priority ?? 99));
+    const sorted = accounts.slice().sort((x, y) => (x.priority ?? 0) - (y.priority ?? 0));
     for (const a of sorted) {
       const mark = a.name === active ? '▶' : ' ';
       const pin = a.priority != null ? ` #${a.priority}` : '';
@@ -689,7 +689,7 @@ async function cmdAccount(sub, arg) {
   // `fleet use auto|clear|none` → drop every pin, pure use-or-lose rotation
   if (['auto', 'clear', 'none'].includes(verb0)) {
     const r = await applyAccountAction('auto');
-    return reportApply(r, 'cleared pins → auto (use-or-lose rotation)');
+    return reportApply(r, 'priorities reset to 0 → auto rotation');
   }
 
   // decide verb + target. `fleet use disable X` / `use enable X` take an explicit
@@ -710,7 +710,7 @@ async function cmdAccount(sub, arg) {
 
   if (verb === 'pin') {
     const r = await applyAccountAction('pin', name);
-    return reportApply(r, `pinned ${name} (#0; others → auto)`);
+    return reportApply(r, `pinned ${name} (first in priority order)`);
   }
   if (verb === 'disable' || verb === 'off') {
     const r = await applyAccountAction('disable', name);
@@ -723,8 +723,8 @@ async function cmdAccount(sub, arg) {
 
 // ── interactive account picker ───────────────────────────────────────────────
 // `fleet use` with no arg → a raw-mode picker: ↑/↓ move a cursor over the proxy
-// accounts (+ an "auto" row), Enter PINS the highlighted account (priority 0,
-// others → auto) applied live on the running proxy, q/Esc/Ctrl-C cancels.
+// accounts (+ an "auto" row), Enter PINS the highlighted account (moves it
+// first in the priority order) live on the running proxy, q/Esc/Ctrl-C cancels.
 // Kept OUT of the live `watch` monitor on purpose (watch is a passive alt-screen
 // redraw loop; a blocking cursor would fight the 1s tick). Renders in the normal
 // buffer (no alt-screen) so the ✓/✗ result survives in scrollback after exit.
@@ -740,14 +740,14 @@ async function cmdPick() {
   await refreshProxy();
   const active = _proxy?.currentAccount;
   const rows = accounts.slice()
-    .sort((x, y) => (x.priority ?? 99) - (y.priority ?? 99) || x.name.localeCompare(y.name))
+    .sort((x, y) => (x.priority ?? 0) - (y.priority ?? 0) || x.name.localeCompare(y.name))
     .map((a) => ({ kind: 'acct', a }));
   rows.push({ kind: 'auto' });                         // last row = clear pins → rotation
   let sel = rows.findIndex((r) => r.kind === 'acct' && r.a.name === active);
   if (sel < 0) sel = 0;
 
   const title = `⇄ teamclaude 계정 선택  (proxy :${teamclaudePort()}${_proxy ? '' : ' — down'})`;
-  const hint = '↑/↓ 이동 · Enter 적용(핀+재시작) · q/Esc 취소';
+  const hint = '↑/↓ 이동 · Enter 적용(핀) · q/Esc 취소';
   let drawn = 0;
   const frame = () => {
     const out = [`${C.cyan}${title}${C.reset}`];
@@ -801,11 +801,11 @@ async function cmdPick() {
         let res, what;
         if (r.kind === 'auto') {
           res = await applyAccountAction('auto');
-          what = 'cleared pins → auto (use-or-lose rotation)';
+          what = 'priorities reset to 0 → auto rotation';
         } else {
           const name = r.a.name;
           res = await applyAccountAction('pin', name);
-          what = `pinned ${name} (#0; others → auto)`;
+          what = `pinned ${name} (first in priority order)`;
         }
         reportApply(res, what);                        // exits 1 on failure; logs ✓ on success
         resolve();
