@@ -16,7 +16,7 @@ import { randomBytes, createHash } from 'node:crypto';
 import { exec } from 'node:child_process';
 import http from 'node:http';
 import { proxyFetch } from './upstream-fetch.js';
-import { tokenPairFromResponse } from './oauth.js';
+import { tokenPairFromResponse, LOGIN_TIMEOUT_MS } from './oauth.js';
 /** @typedef {import('./types.js').CodedError} CodedError */
 
 export const DEFAULT_CODEX_CREDENTIALS_PATH = '~/.codex/auth.json';
@@ -244,7 +244,7 @@ export function codexCallbackHandler(expectedState, { resolve, reject }) {
  * `showUrl: false` skips the printed fallback URL, for a caller whose console
  * is the TUI's one-line activity pane.
  */
-export async function loginCodex({ noBrowser = false, timeoutMs = 120_000, showUrl = true, routing = null } = {}) {
+export async function loginCodex({ noBrowser = false, timeoutMs = LOGIN_TIMEOUT_MS, showUrl = true, routing = null } = {}) {
   const codeVerifier = randomBytes(32).toString('base64url');
   const codeChallenge = createHash('sha256').update(codeVerifier).digest('base64url');
   const state = randomBytes(32).toString('base64url');
@@ -270,7 +270,7 @@ export async function loginCodex({ noBrowser = false, timeoutMs = 120_000, showU
       }
     });
 
-    const timer = setTimeout(() => { reject(new Error('Login timed out after 2 minutes')); server.close(); }, timeoutMs);
+    const timer = setTimeout(() => { reject(new Error(`Login timed out after ${Math.round(timeoutMs / 60_000)} minutes`)); server.close(); }, timeoutMs);
     timer.unref();
     // Bind 127.0.0.1 rather than all interfaces: this listener briefly accepts
     // an authorization code, and nothing off this machine should reach it.

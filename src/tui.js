@@ -1465,7 +1465,7 @@ export class TUI {
     // for Codex for the fixed callback port as well.
     if (this._loggingIn) { this._addLog(`Still waiting on the sign-in for "${this._loggingIn}"`); return; }
     this._loggingIn = acct.name;
-    this._addLog(`Sign in as "${acct.name}" in the browser (waits 2 minutes)...`);
+    this._addLog(`Sign in as "${acct.name}" in the browser (waits 10 minutes)...`);
     try {
       const outcome = await this.loginAccount(acct);
       if (outcome?.name && outcome.name !== acct.name) {

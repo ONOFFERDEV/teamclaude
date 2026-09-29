@@ -736,7 +736,7 @@ export async function loginOAuth({ interactive = true, routing = null } = {}) {
   // stdin. A caller that owns the terminal — the TUI, whose stdin is its key
   // handler and whose console is a one-line-per-entry activity pane — can use
   // neither, so `interactive: false` leaves the browser callback as the only
-  // way in. The callback server's own two-minute timeout still ends the wait.
+  // way in. The callback server's own ten-minute timeout still ends the wait.
   if (interactive) console.log(`If it doesn't open, visit:\n  ${authUrl.toString()}\n`);
   openBrowser(authUrl.toString());
 
@@ -853,6 +853,9 @@ function raceWithStdinCode(callbackPromise, expectedState) {
  * used to abort the whole login by arriving with `?error=` or with no state at
  * all. Exported for tests.
  */
+/** How long a browser login waits for its callback (codex-auth.js shares it). */
+export const LOGIN_TIMEOUT_MS = 600_000;
+
 export function startCallbackServer(expectedState) {
   return new Promise((resolve, reject) => {
     let resolveCode, rejectCode;
@@ -897,11 +900,13 @@ export function startCallbackServer(expectedState) {
     });
     server.on('error', reject);
 
-    // Timeout after 2 minutes (unref so it doesn't keep the process alive)
+    // Timeout after 10 minutes (unref so it doesn't keep the process alive):
+    // signing several accounts in back to back, switching browser profiles in
+    // between, routinely outlasted a two-minute window.
     const timer = setTimeout(() => {
-      rejectCode(new Error('Login timed out after 2 minutes'));
+      rejectCode(new Error('Login timed out after 10 minutes'));
       server.close();
-    }, 120_000);
+    }, LOGIN_TIMEOUT_MS);
     timer.unref();
   });
 }

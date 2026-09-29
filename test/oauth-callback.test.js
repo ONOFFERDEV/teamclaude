@@ -111,3 +111,19 @@ test('a Codex callback with the right state still reports an upstream error or a
     s.server.close();
   }
 });
+
+test('the Anthropic callback waits ten minutes, not two, before giving up', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { codePromise, server } = await startCallbackServer('st');
+  try {
+    let err = null;
+    codePromise.catch(e => { err = e; });
+    t.mock.timers.tick(2 * 60_000);
+    await Promise.resolve();
+    assert.equal(err, null, 'still waiting at the old two-minute mark');
+    t.mock.timers.tick(8 * 60_000);
+    await assert.rejects(codePromise, /timed out after 10 minutes/);
+  } finally {
+    server.close();
+  }
+});
