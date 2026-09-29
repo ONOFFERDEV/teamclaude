@@ -224,6 +224,26 @@ switch (command) {
     console.log(currentVersion() || 'unknown');
     process.exit(0);
     break;
+  // Fleet: the Claude Code session dashboard (src/fleet). `watch` runs its own
+  // alt-screen loop and exits on its own; the one-shot verbs exit here.
+  // `teamclaude fleet <verb>` is the same, spelled out (bare `fleet` = watch).
+  case 'fleet':
+  case 'watch':
+  case 'ls':
+  case 'list':
+  case 'send':
+  case 'all':
+  case 'broadcast':
+  case 'bg':
+  case 'use':
+  case 'pick':
+  case 'clean': {
+    const fleetArgs = command === 'fleet' ? args.slice(1) : args;
+    const { fleetMain } = await import('./fleet/fleet.js');
+    await fleetMain(fleetArgs);
+    if (fleetArgs[0] !== undefined && fleetArgs[0] !== 'watch') process.exit(0);
+    break;
+  }
   case 'help':
   case '--help':
   case '-h':
@@ -2485,6 +2505,16 @@ Commands:
   update              Check npm for a newer teamclaude and install it
   version             Print the installed version
   help                Show this help
+
+Fleet (Claude Code session dashboard; also spelled 'teamclaude fleet <verb>'):
+  watch               Live dashboard of every Claude Code session (alt-screen)
+  ls                  One-shot session table (report-only; never starts the proxy)
+  send <prefix> <msg> Queue a message to one session (prefix of id/name/folder)
+  all <msg>           Broadcast a message to every live session
+  bg <task> [cwd]     Spawn a new background agent (claude --bg) via the proxy
+  use [account]       Pin an account (interactive picker when no name given)
+  pick                Interactive account picker (same as bare "use")
+  clean               Forget closed-session state dirs not seen in >2h
 
 Options:
   --name NAME         Set account name (import/login)
