@@ -359,6 +359,10 @@ export function resolveClientAuth(proxyConfig, presented) {
 // Control-plane writes that change the config file, with the refusal a
 // caller holding a client key (rather than the operator's proxy.apiKey) gets.
 // See the check in createProxyServer for why a tenant may not reach these.
+// How many completed requests GET /teamclaude/activity keeps: a live tail for a
+// dashboard, not an audit log.
+const ACTIVITY_MAX = 120;
+
 const CLIENT_KEY_REFUSED_PATHS = new Map([
   ['/teamclaude/threshold', 'a client key cannot change settings'],
   ['/teamclaude/priority', 'a client key cannot change accounts'],
@@ -398,6 +402,20 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
       logDir = null;
     }
   }
+
+  // Activity ring: a bounded in-memory tail of completed requests, so a local
+  // monitor (the fleet dashboard) can read which call went to which account over
+  // GET /teamclaude/activity. Fed by wrapping onRequestEnd; Object.create keeps
+  // every other hook — including ones the caller assigns later — delegating to
+  // the caller's object. Only these fields are kept: never headers or bodies.
+  /** @type {{ ts: number, method: string, path: string, account: string|null, status: number|null }[]} */
+  const activity = [];
+  const activityHooks = Object.create(hooks);
+  activityHooks.onRequestEnd = (/** @type {any} */ id, /** @type {any} */ info) => {
+    activity.push({ ts: Date.now(), method: info.method, path: info.path, account: info.account ?? null, status: info.status ?? null });
+    if (activity.length > ACTIVITY_MAX) activity.shift();
+    hooks.onRequestEnd?.(id, info);
+  };
 
   const requestHandler = async (req, res) => {
     try {
@@ -533,6 +551,14 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
         // Counters only: how full the upstream admission gate is (see
         // upstream-fetch.js), never which origins or requests.
         res.end(JSON.stringify({ ...extra, ...status, upstreamPool: upstreamPoolStatus() }, null, 2));
+        return;
+      }
+
+      // Recent requests, newest first (the activity ring above). Read-only, so
+      // it sits behind the same gate as /teamclaude/status.
+      if (req.method === 'GET' && req.url === '/teamclaude/activity') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ events: activity.slice().reverse() }));
         return;
       }
 
@@ -848,7 +874,7 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
   // Opt-in egress pin: null unless config.egress.pin is set, and then shared by
   // the base listener and the MITM one so both honour the same hold.
   const egress = createEgressGuard(config, logLine);
-  const forward = createProxyRequestListener({ accountManager, upstream, logDir, hooks, sx, holdMs, config, egress, clientUsage, dimensionUsage });
+  const forward = createProxyRequestListener({ accountManager, upstream, logDir, hooks: activityHooks, sx, holdMs, config, egress, clientUsage, dimensionUsage });
   const server = http.createServer(requestHandler);
   server.keepAliveTimeout = KEEP_ALIVE_TIMEOUT_MS;
 
@@ -890,7 +916,7 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
     const c = await certsPromise;
     return { key: c.leafKeyPem, cert: c.leafCertPem };
   };
-  server.on('connect', createConnectHandler({ config, accountManager, ensureLeaf, logDir, hooks, log: logLine, sx, egress, clientUsage, dimensionUsage }));
+  server.on('connect', createConnectHandler({ config, accountManager, ensureLeaf, logDir, hooks: activityHooks, log: logLine, sx, egress, clientUsage, dimensionUsage }));
   // Remote Control's real-time channel is a WebSocket, not a request/response
   // call — Node fires 'upgrade' for that handshake, never 'request', so it
   // needs its own listener (base-URL routing path; the MITM path wires the
