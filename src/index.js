@@ -50,6 +50,7 @@ import { parseRoutingUrl, routingToUrl, describeRouting, checkRouting } from './
 import { proxyFetch } from './upstream-fetch.js';
 import { upstreamFor } from './provider.js';
 import { startEventLoopMonitor } from './event-loop-monitor.js';
+import { recordServerState, stopRunningServer, describeStopFailure, waitForPortRelease } from './server-lifecycle.js';
 import {
   ConfigOpError,
   DISTRIBUTE_MODES,
@@ -117,6 +118,13 @@ const command = args[0];
 switch (command) {
   case 'server':
     await serverCommand();
+    break;
+  case 'stop':
+    await stopCommand();
+    process.exit(0);
+    break;
+  case 'restart':
+    await restartCommand();
     break;
   case 'run':
     await runCommand();
@@ -756,6 +764,7 @@ async function serverCommand() {
     // benign runtime handler so a later 'error' is logged rather than thrown.
     server.removeListener('error', onListenError);
     server.on('error', err => console.error(`[TeamClaude] Server error: ${err.message}`));
+    recordServerState({ port, host: bindHost });
     // Announce an egress proxy, especially one inherited from the environment:
     // it changes where every upstream byte goes, and a value nobody typed here
     // should never be in force silently.
@@ -876,6 +885,27 @@ async function serverCommand() {
   // and the quota-state save; routed through the same funnel, a vanished
   // terminal is an orderly exit like any other.
   process.on('SIGHUP', shutdown);
+}
+
+// ── stop / restart (see server-lifecycle.js) ────────────────
+
+async function stopCommand() {
+  const r = await stopRunningServer();
+  if (r.stopped) { console.log(`Stopped TeamClaude server (pid ${r.pid}, port ${r.port}).`); return; }
+  if (r.reason === 'not-running') { console.log('No TeamClaude server is running.'); return; }
+  console.error(describeStopFailure(r));
+  process.exit(1);
+}
+
+async function restartCommand() {
+  const r = await stopRunningServer();
+  if (r.stopped) console.log(`Stopped previous server (pid ${r.pid}).`);
+  else if (r.reason !== 'not-running') {
+    console.error(`Could not stop the existing server; aborting restart. ${describeStopFailure(r)}`);
+    process.exit(1);
+  }
+  await waitForPortRelease(await loadConfig());
+  await serverCommand();
 }
 
 // ── import ──────────────────────────────────────────────────
@@ -2393,6 +2423,8 @@ Usage: teamclaude [command] [options]
 
 Commands:
   server              Start the proxy server (default; --headless to skip the TUI)
+  stop                Stop the running proxy server (any platform; no service needed)
+  restart             Stop the running server (if any) and start a fresh one
   import              Import credentials from Claude Code
   login               OAuth login via browser
   login --token       OAuth login via copy/paste (no local callback; for headless/remote)
@@ -2846,6 +2878,7 @@ function handleServerListenError(err, port) {
     console.error(`[TeamClaude] Port ${port} is already in use.`);
     console.error('Another TeamClaude proxy may already be running.');
     console.error('Check the existing server with: teamclaude status');
+    console.error('Stop or restart it with:        teamclaude stop | teamclaude restart');
     console.error(`Find the listener with: lsof -nP -iTCP:${port} -sTCP:LISTEN`);
   } else if (err.code === 'EACCES') {
     console.error(`[TeamClaude] Permission denied while listening on port ${port}.`);
